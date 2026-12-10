@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, nextTick, onBeforeUnmount } from 'vue'
+import { useEditorImagePaste } from '@/composables/useEditorImagePaste'
 import SettingDrawer from '@/components/settings/SettingDrawer.vue'
 import { marked } from 'marked'
 import { DialogPlugin, MessagePlugin } from 'tdesign-vue-next'
@@ -79,6 +80,19 @@ const form = reactive({
   content: '',
   status: 'draft' as ManualStatus,
 })
+
+const { uploading, pasteMarkdown } = useEditorImagePaste(() => form.kbId)
+const pastedPreviews = new Map<string, string>()
+const clearPastedPreviews = () => {
+  for (const url of pastedPreviews.values()) URL.revokeObjectURL(url)
+  pastedPreviews.clear()
+}
+const onPaste = (event: ClipboardEvent) => {
+  if (saving.value) return
+  pasteMarkdown(event, (reference, file) => {
+    pastedPreviews.set(reference, URL.createObjectURL(file))
+  })
+}
 
 const initialLoaded = ref(false)
 const kbOptions = ref<KnowledgeBaseOption[]>([])
@@ -460,7 +474,7 @@ const viewOptions = computed(() => [
 ])
 
 const handleToolbarAction = (action: ToolbarAction) => {
-  if (saving.value) {
+  if (uploading.value || saving.value) {
     return
   }
   // Formatting acts on the textarea, so bring it back into view first.
@@ -503,6 +517,7 @@ const readEditorState = (event: KeyboardEvent) => {
  * behaviour a bare <textarea> does not provide.
  */
 const handleEditorKeydown = (event: KeyboardEvent) => {
+  if (uploading.value) return
   // Never steal a key from an IME mid-composition (Chinese/Japanese input).
   if (event.isComposing || event.keyCode === 229) return
 
@@ -581,11 +596,23 @@ const previewHTML = computed(() => {
 
 watch([previewHTML, activeView, () => form.kbId], async () => {
   await nextTick()
-  if (showPreview.value) await hydrateProtectedFileImages(previewRoot.value,
+  if (!showPreview.value) return
+  // New files acquire their document binding on save. Preview the original
+  // clipboard bytes until then, including when editing a shared workspace.
+  for (const img of previewRoot.value?.querySelectorAll<HTMLImageElement>('img[data-protected-src]') ?? []) {
+    const url = pastedPreviews.get(img.dataset.protectedSrc ?? '')
+    if (url) {
+      img.src = url
+      delete img.dataset.protectedSrc
+      delete img.dataset.imgLoading
+    }
+  }
+  await hydrateProtectedFileImages(previewRoot.value,
     mode.value === 'edit' && form.kbId ? { mode: 'knowledgeBase', kbId: form.kbId } : undefined)
 })
 
-const kbDisabled = computed(() => mode.value === 'edit' && !!form.kbId)
+const kbDisabled = computed(() => uploading.value || (mode.value === 'edit' && !!form.kbId)
+  || [...pastedPreviews.keys()].some(reference => form.content.includes(reference)))
 
 const dialogTitle = computed(() =>
   mode.value === 'edit' ? t('manualEditor.title.edit') : t('manualEditor.title.create'),
@@ -714,6 +741,7 @@ const loadKnowledgeContent = async () => {
 }
 
 const resetForm = () => {
+  clearPastedPreviews()
   currentKnowledgeId.value = knowledgeId.value || null
   form.kbId = uiStore.manualEditorKBId || ''
   form.title = uiStore.manualEditorInitialTitle || ''
@@ -775,7 +803,7 @@ const validateForm = (targetStatus: ManualStatus): boolean => {
 }
 
 const handleSave = async (targetStatus: ManualStatus) => {
-  if (saving.value || !validateForm(targetStatus)) {
+  if (uploading.value || saving.value || !validateForm(targetStatus)) {
     return
   }
   saving.value = true
@@ -878,6 +906,7 @@ const markPristine = () => {
 const isDirty = () => initialLoaded.value && snapshot() !== pristineSnapshot.value
 
 const handleClose = () => {
+  if (uploading.value) return
   if (!isDirty()) {
     uiStore.closeManualEditor()
     return
@@ -910,6 +939,7 @@ watch(visible, async (val) => {
 })
 
 onBeforeUnmount(() => {
+  clearPastedPreviews()
   editorAreaObserver?.disconnect()
   editorAreaObserver = null
 })
@@ -947,7 +977,7 @@ onBeforeUnmount(() => {
           theme="default"
           variant="outline"
           class="manual-editor-cancel-btn"
-          :disabled="saving"
+          :disabled="uploading || saving"
           @click="handleClose"
         >
           {{ $t('manualEditor.actions.cancel') }}
@@ -957,7 +987,7 @@ onBeforeUnmount(() => {
           theme="default"
           @click="handleSave('draft')"
           :loading="saving && savingAction === 'draft'"
-          :disabled="saving && savingAction !== 'draft'"
+          :disabled="uploading || (saving && savingAction !== 'draft')"
         >
           {{ $t('manualEditor.actions.saveDraft') }}
         </t-button>
@@ -965,7 +995,7 @@ onBeforeUnmount(() => {
           theme="primary"
           @click="handleSave('publish')"
           :loading="saving && savingAction === 'publish'"
-          :disabled="saving && savingAction !== 'publish'"
+          :disabled="uploading || (saving && savingAction !== 'publish')"
         >
           {{ $t('manualEditor.actions.publish') }}
         </t-button>
@@ -1093,6 +1123,9 @@ onBeforeUnmount(() => {
             <textarea
               v-if="!contentLoading"
               ref="textareaEl"
+              :readonly="uploading || saving"
+              :aria-busy="uploading"
+              @paste="onPaste"
               v-model="form.content"
               class="editor-textarea"
               spellcheck="false"

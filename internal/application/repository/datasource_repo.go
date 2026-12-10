@@ -8,6 +8,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // DataSourceRepository provides data access for data sources
@@ -107,11 +108,15 @@ func (r *DataSourceRepository) UpdateSyncState(ctx context.Context, ds *types.Da
 	if ds.ID == "" {
 		return errors.New("data source id is empty")
 	}
+	var status any = ds.Status
+	if ds.Type == types.ConnectorTypeWecomDrive {
+		status = gorm.Expr("CASE WHEN status = ? THEN status ELSE ? END", types.DataSourceStatusPaused, ds.Status)
+	}
 	if err := r.db.WithContext(ctx).
 		Model(&types.DataSource{}).
 		Where("id = ?", ds.ID).
 		Updates(map[string]interface{}{
-			"status":           ds.Status,
+			"status":           status,
 			"last_sync_at":     ds.LastSyncAt,
 			"last_sync_cursor": ds.LastSyncCursor,
 			"last_sync_result": ds.LastSyncResult,
@@ -140,7 +145,7 @@ func (r *DataSourceRepository) Delete(ctx context.Context, id string) error {
 func (r *DataSourceRepository) FindActive(ctx context.Context) ([]*types.DataSource, error) {
 	var dataSources []*types.DataSource
 	if err := r.db.WithContext(ctx).
-		Where("status = ?", types.DataSourceStatusActive).
+		Where("status = ? OR (type = ? AND status = ?)", types.DataSourceStatusActive, types.ConnectorTypeWecomDrive, types.DataSourceStatusError).
 		Where("deleted_at IS NULL").
 		Where("sync_schedule != ''").
 		Order("created_at DESC").
@@ -165,10 +170,30 @@ func (r *SyncLogRepository) Create(ctx context.Context, log *types.SyncLog) erro
 	if log == nil {
 		return errors.New("sync log is nil")
 	}
-	if err := r.db.WithContext(ctx).Create(log).Error; err != nil {
-		return err
-	}
-	return nil
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var ds types.DataSource
+		if err := tx.Model(&types.DataSource{}).Select("type").Where("id = ?", log.DataSourceID).Scan(&ds).Error; err != nil {
+			return err
+		}
+		if ds.Type == types.ConnectorTypeWecomDrive {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", log.DataSourceID).First(&ds).Error; err != nil {
+				return err
+			}
+			// Manual and scheduled requests share the row lock, including across replicas.
+			cutoff := time.Now().UTC().Add(-2*time.Hour - 10*time.Minute)
+			if err := tx.Model(&types.SyncLog{}).Where("data_source_id = ? AND status = ? AND started_at < ?", ds.ID, types.SyncLogStatusRunning, cutoff).Updates(map[string]any{"status": types.SyncLogStatusFailed, "finished_at": time.Now().UTC(), "error_message": "同步进程中断或超时，请重新同步"}).Error; err != nil {
+				return err
+			}
+			var count int64
+			if err := tx.Model(&types.SyncLog{}).Where("data_source_id = ? AND status = ?", ds.ID, types.SyncLogStatusRunning).Count(&count).Error; err != nil {
+				return err
+			}
+			if count > 0 {
+				return errors.New("已有同步任务正在执行，请在同步记录中查看进度")
+			}
+		}
+		return tx.Create(log).Error
+	})
 }
 
 // FindByID retrieves a sync log by ID

@@ -9,9 +9,11 @@ import {
   pauseDataSource,
   resumeDataSource,
   type DataSource,
+  type SyncResultDetail,
 } from '@/api/datasource'
 import { humanizeCron, relativeTime } from '@/utils/cronHumanize'
 import DataSourceEditorDialog from './DataSourceEditorDialog.vue'
+import WecomDriveDialog from './WecomDriveDialog.vue'
 import DataSourceSyncLogs from './DataSourceSyncLogs.vue'
 import DataSourceTypeIcon from './DataSourceTypeIcon.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -29,11 +31,13 @@ const canManageDataSource = computed(() => authStore.hasRole('admin'))
 const dataSources = ref<DataSource[]>([])
 const loading = ref(false)
 const editorVisible = ref(false)
+const wecomVisible = ref(false)
 const editingDs = ref<DataSource | null>(null)
 const logsVisible = ref(false)
 const logsDsId = ref('')
 const logsDsName = ref('')
 const pollTimer = ref<number | null>(null)
+let disposed = false
 
 function stopPolling() {
   if (pollTimer.value !== null) {
@@ -42,11 +46,12 @@ function stopPolling() {
   }
 }
 
-function schedulePolling() {
+function schedulePolling(delay = 3000) {
   stopPolling()
+  if (disposed) return
   pollTimer.value = window.setTimeout(() => {
     loadList(true)
-  }, 3000)
+  }, delay)
 }
 
 async function loadList(silent = false) {
@@ -57,11 +62,7 @@ async function loadList(silent = false) {
     emit('count', dataSources.value.length)
 
     const hasRunningSync = dataSources.value.some(ds => ds.latest_sync_log?.status === 'running')
-    if (hasRunningSync) {
-      schedulePolling()
-    } else {
-      stopPolling()
-    }
+    schedulePolling(hasRunningSync ? 3000 : 15000)
   } catch (e: any) {
     console.error(e)
   } finally {
@@ -76,8 +77,11 @@ function openCreate() {
 
 function openEdit(ds: DataSource) {
   editingDs.value = ds
-  editorVisible.value = true
+  if (ds.type === 'wecom_drive') wecomVisible.value = true
+  else editorVisible.value = true
 }
+
+function openWecom() { editingDs.value = null; wecomVisible.value = true }
 
 function openLogs(ds: DataSource) {
   logsDsId.value = ds.id
@@ -100,6 +104,7 @@ async function handleSync(ds: DataSource) {
     await triggerSync(ds.id)
     MessagePlugin.success(t('datasource.syncTriggered'))
     await loadList(true)
+    if (ds.type === 'wecom_drive') openLogs(ds)
   } catch (e: any) {
     MessagePlugin.error(e?.message || e?.error || t('datasource.syncFailed'))
   }
@@ -134,10 +139,14 @@ function syncModeLabel(mode: string) {
 }
 
 function connectorLabel(type: string) {
+  if (type === 'wecom_drive') return '企业微信微盘'
   return t(`datasource.connector.${type}`) || type
 }
 
 function scheduleLabel(cron: string) {
+  const daily = cron.match(/^CRON_TZ=Asia\/Shanghai 0 (\d+) (\d+) \* \* \*$/)
+  if (daily) return `每天 ${daily[2].padStart(2, '0')}:${daily[1].padStart(2, '0')}（北京时间）`
+  if (cron.startsWith('CRON_TZ=Asia/Shanghai ')) return humanizeCron(cron.replace('CRON_TZ=Asia/Shanghai ', ''), t) + '（北京时间）'
   return humanizeCron(cron, t)
 }
 
@@ -154,12 +163,26 @@ function syncResultPills(ds: DataSource) {
   const log = ds.latest_sync_log
   if (!log) return []
   const pills: { text: string; cls: string }[] = []
-  if (log.items_created > 0) pills.push({ text: `+${log.items_created}`, cls: 'created' })
-  if (log.items_updated > 0) pills.push({ text: `~${log.items_updated}`, cls: 'updated' })
+  if (log.items_created > 0) pills.push({ text: `新增 ${log.items_created} 份`, cls: 'created' })
+  if (log.items_updated > 0) pills.push({ text: `更新 ${log.items_updated} 份`, cls: 'updated' })
   if (log.items_deleted > 0) pills.push({ text: `-${log.items_deleted}`, cls: 'deleted' })
   if (log.items_failed > 0) pills.push({ text: `${log.items_failed} ${t('datasource.logMetric.failed')}`, cls: 'failed' })
-  if (log.items_skipped > 0) pills.push({ text: `${log.items_skipped} ${t('datasource.logMetric.skipped')}`, cls: 'skipped' })
+  if (log.items_skipped > 0) pills.push({ text: ds.type === 'wecom_drive' ? `未变化 ${log.items_skipped} 份` : `${log.items_skipped} ${t('datasource.logMetric.skipped')}`, cls: 'skipped' })
   return pills
+}
+
+function recentDocuments(ds: DataSource) {
+  return ds.latest_sync_log?.result?.items || []
+}
+
+function documentResult(item: NonNullable<SyncResultDetail['items']>[number]) {
+  if (item.status === 'failed') return '失败'
+  if (item.status === 'syncing') return '正在入库'
+  if (item.status === 'parsing') return '正在解析'
+  if (item.action === 'unchanged') return '未变化，已可用'
+  if (item.action === 'created') return '新增，解析完成'
+  if (item.action === 'updated') return '更新，解析完成'
+  return item.status
 }
 
 function lastSyncStatusLabel(ds: DataSource) {
@@ -178,7 +201,7 @@ function onEditorSaved() {
 }
 
 onMounted(loadList)
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => { disposed = true; stopPolling() })
 </script>
 
 <template>
@@ -186,6 +209,7 @@ onBeforeUnmount(stopPolling)
     <div class="section-header">
       <h2>{{ t('datasource.title') }}</h2>
       <p class="section-description">{{ t('datasource.description') }}</p>
+      <t-button v-if="canManageDataSource" variant="outline" style="margin-top:16px" @click="openWecom">添加企业微信微盘</t-button>
     </div>
 
     <t-loading :loading="loading" size="small" class="ds-list-loading">
@@ -198,12 +222,12 @@ onBeforeUnmount(stopPolling)
 
       <div v-else-if="!loading" class="ds-grid">
         <component
-          :is="canManageDataSource ? 'button' : 'div'"
+          :is="canManageDataSource && ds.type !== 'wecom_drive' ? 'button' : 'div'"
           v-for="ds in dataSources"
           :key="ds.id"
-          :type="canManageDataSource ? 'button' : undefined"
-          :class="['ds-card', `ds-card--${ds.type}`, { 'ds-card--clickable': canManageDataSource }]"
-          @click="canManageDataSource ? openEdit(ds) : undefined"
+          :type="canManageDataSource && ds.type !== 'wecom_drive' ? 'button' : undefined"
+          :class="['ds-card', `ds-card--${ds.type}`, { 'ds-card--clickable': canManageDataSource && ds.type !== 'wecom_drive' }]"
+          @click="canManageDataSource && ds.type !== 'wecom_drive' ? openEdit(ds) : undefined"
         >
           <div class="ds-card__badge">
             <DataSourceTypeIcon :type="ds.type" variant="badge" />
@@ -307,6 +331,28 @@ onBeforeUnmount(stopPolling)
               <t-icon name="error-circle-filled" size="14px" />
               <span>{{ ds.error_message }}</span>
             </div>
+            <template v-if="ds.type === 'wecom_drive'">
+              <div v-if="ds.latest_sync_log" class="wecom-recent">
+                <div class="wecom-recent__heading">
+                  <strong>最近同步的文档</strong>
+                  <span>{{ ds.latest_sync_log.result?.trigger === 'schedule' ? '定时同步' : '手动同步' }} · {{ new Date(ds.latest_sync_log.started_at).toLocaleString() }}</span>
+                </div>
+                <div v-for="item in recentDocuments(ds).slice(0, 3)" :key="item.external_id" class="wecom-recent__document">
+                  <router-link v-if="item.knowledge_id" :to="{ path: `/platform/knowledge-bases/${kbId}`, query: { knowledge_id: item.knowledge_id } }" target="_blank" :title="item.path">{{ item.title }}</router-link>
+                  <span v-else>{{ item.title }}</span>
+                  <span :class="{ 'wecom-result--failed': item.status === 'failed' }">{{ documentResult(item) }}</span>
+                  <div v-if="item.error" class="wecom-recent__error">{{ item.error }}</div>
+                </div>
+                <p v-if="!recentDocuments(ds).length" class="wecom-recent__hint">{{ isSyncRunning(ds) ? '正在读取目录，文档明细将随进度更新。' : '本次没有文档明细，可在同步记录中查看任务结果。' }}</p>
+                <p v-if="recentDocuments(ds).length > 3" class="wecom-recent__hint">共 {{ recentDocuments(ds).length }} 份文档，在「同步记录」中查看全部。</p>
+                <p v-if="ds.latest_sync_log.result?.discovery" class="wecom-recent__hint">已确认目录内 {{ ds.latest_sync_log.result.discovery.matched }} 份，其中补搜找回 {{ ds.latest_sync_log.result.discovery.recovered }} 份。搜索不保证目录清单完整，范围核对情况见「同步记录」。</p>
+              </div>
+              <div class="wecom-actions" @click.stop>
+                <t-button variant="outline" @click="openLogs(ds)"><template #icon><t-icon name="root-list" /></template>同步记录</t-button>
+                <t-button v-if="canManageDataSource" theme="primary" :disabled="isSyncRunning(ds)" @click="handleSync(ds)"><template #icon><t-icon name="refresh" /></template>{{ isSyncRunning(ds) ? '同步中' : '立即同步' }}</t-button>
+                <t-button v-if="canManageDataSource" variant="text" @click="openEdit(ds)">配置目录与时间</t-button>
+              </div>
+            </template>
           </div>
         </component>
 
@@ -324,6 +370,7 @@ onBeforeUnmount(stopPolling)
       </div>
     </t-loading>
 
+    <WecomDriveDialog v-model:visible="wecomVisible" :kb-id="kbId" :data-source="editingDs" @saved="onEditorSaved" />
     <DataSourceEditorDialog
       v-model:visible="editorVisible"
       :kb-id="kbId"
@@ -335,6 +382,7 @@ onBeforeUnmount(stopPolling)
       v-model:visible="logsVisible"
       :data-source-id="logsDsId"
       :data-source-name="logsDsName"
+      :knowledge-base-id="kbId"
     />
   </div>
 </template>
@@ -619,6 +667,22 @@ onBeforeUnmount(stopPolling)
   background: currentColor;
   flex-shrink: 0;
 }
+
+.ds-card--wecom_drive {
+  grid-column: 1 / -1;
+  .ds-card__action-btn { opacity: 1; }
+  .ds-card__metric { color: var(--td-text-color-secondary); }
+}
+.wecom-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 16px; }
+.wecom-recent { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--td-border-level-1-color); }
+.wecom-recent__heading { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: var(--app-text-md); margin-bottom: 8px; }
+.wecom-recent__heading > span, .wecom-recent__hint { color: var(--td-text-color-secondary); font-size: var(--app-text-sm); }
+.wecom-recent__document { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; padding: 6px 0; font-size: var(--app-text-md); overflow-wrap: anywhere; }
+.wecom-recent__document > a { color: var(--td-brand-color); text-decoration: none; }
+.wecom-recent__document > a:hover { text-decoration: underline; }
+.wecom-recent__document > span:last-child { color: var(--td-text-color-secondary); }
+.wecom-recent__document .wecom-result--failed, .wecom-recent__error { color: var(--td-error-color); }
+.wecom-recent__error { flex-basis: 100%; }
 
 .ds-icon-spin {
   animation: wk-spin 1s linear infinite;

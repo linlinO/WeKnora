@@ -7,8 +7,10 @@ import rssIcon from '@/assets/img/datasource-rss.svg'
 import confluenceIcon from '@/assets/img/datasource-confluence.svg'
 import dingtalkIcon from '@/assets/img/im/dingtalk.svg'
 import imaIcon from '@/assets/img/datasource-ima.png'
+import wecomIcon from '@/assets/img/im/wecom.svg'
 
 export const datasourceIconMap: Record<string, string> = {
+  wecom_drive: wecomIcon,
   feishu: feishuIcon,
   lark: larkIcon,
   // Drive (云盘) connectors reuse the wiki icons - same product, same brand.

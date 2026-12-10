@@ -115,6 +115,7 @@ func (i QueryIntent) NeedsKBRetrieval() bool {
 type PipelineState struct {
 	ReadinessChecked bool              `json:"-"`
 	IncidentActive   bool              `json:"-"`
+	IncidentRepeated bool              `json:"-"`
 	IncidentInput    string            `json:"-"`
 	IncidentScope    string            `json:"-"`
 	IncidentFacts    map[string]string `json:"-"`

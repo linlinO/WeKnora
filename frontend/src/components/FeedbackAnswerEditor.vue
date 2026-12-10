@@ -2,7 +2,7 @@
   <div class="feedback-editor">
     <div class="editor-heading">
       <strong>标准答案</strong>
-      <t-radio-group v-model="mode" size="small" variant="default-filled" :disabled="disabled">
+      <t-radio-group v-model="mode" size="small" variant="default-filled" :disabled="locked">
         <t-radio-button value="rich">富文本</t-radio-button>
         <t-radio-button value="markdown">Markdown</t-radio-button>
       </t-radio-group>
@@ -10,30 +10,34 @@
     <template v-if="mode === 'rich'">
       <div class="format-toolbar" role="toolbar" aria-label="答案格式">
         <button v-for="tool in tools" :key="tool.label" type="button" :title="tool.label"
-          :aria-label="tool.label" :disabled="disabled" @click="tool.run">{{ tool.text }}</button>
-        <button type="button" :disabled="disabled" @click="openLink('link')">链接</button>
-        <button type="button" :disabled="disabled" @click="openLink('image')">图片</button>
+          :aria-label="tool.label" :disabled="locked" @click="tool.run">{{ tool.text }}</button>
+        <button type="button" :disabled="locked" @click="openLink('link')">链接</button>
+        <button type="button" :disabled="locked" @click="openLink('image')">图片</button>
         <template v-if="editor?.isActive('table')">
-          <button type="button" :disabled="disabled" @click="editor?.chain().focus().addRowAfter().run()">加行</button>
-          <button type="button" :disabled="disabled" @click="editor?.chain().focus().addColumnAfter().run()">加列</button>
-          <button type="button" :disabled="disabled" @click="editor?.chain().focus().deleteTable().run()">删除表格</button>
+          <button type="button" :disabled="locked" @click="editor?.chain().focus().addRowAfter().run()">加行</button>
+          <button type="button" :disabled="locked" @click="editor?.chain().focus().addColumnAfter().run()">加列</button>
+          <button type="button" :disabled="locked" @click="editor?.chain().focus().deleteTable().run()">删除表格</button>
         </template>
       </div>
       <EditorContent :editor="editor" class="editor-content" />
     </template>
-    <textarea v-else class="markdown-source" :value="modelValue" :disabled="disabled" aria-label="标准答案 Markdown"
+    <textarea v-else class="markdown-source" :value="modelValue" :disabled="locked" aria-label="标准答案 Markdown"
+      @paste="pasteMarkdown($event)"
       @input="emit('update:modelValue', ($event.target as HTMLTextAreaElement).value)" />
     <section v-if="linkOpen" class="link-form" :aria-label="linkType === 'image' ? '插入图片' : '插入链接'">
       <t-input v-model="linkURL" aria-label="链接地址" placeholder="https://…" />
       <p class="editor-hint">使用长期可访问的 HTTP/HTTPS 地址。临时文件地址不会保存到知识库。</p>
-      <t-button size="small" :disabled="disabled" @click="insertLink">插入</t-button>
+      <t-button size="small" :disabled="locked" @click="insertLink">插入</t-button>
       <t-button size="small" variant="text" @click="linkOpen = false">取消</t-button>
     </section>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { useEditorImagePaste } from '@/composables/useEditorImagePaste'
+import { hydrateProtectedFileImages } from '@/utils/security'
+import { isProviderFileURL } from '@/utils/protectedFileAccess'
+import { computed, ref, watch } from 'vue'
 import { useEditor, EditorContent } from '@tiptap/vue-3'
 import StarterKit from '@tiptap/starter-kit'
 import { Markdown } from '@tiptap/markdown'
@@ -42,26 +46,53 @@ import { TableKit } from '@tiptap/extension-table'
 import DOMPurify from 'dompurify'
 import { MessagePlugin } from 'tdesign-vue-next'
 
-const props = defineProps<{ modelValue: string; disabled?: boolean }>()
-const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
+const props = defineProps<{ modelValue: string; kbId?: string; disabled?: boolean }>()
+const emit = defineEmits<{ 'update:modelValue': [value: string]; uploading: [value: boolean] }>()
+const { uploading, paste, pasteMarkdown } = useEditorImagePaste(() => props.kbId ?? '', value => emit('uploading', value))
+const locked = computed(() => props.disabled || uploading.value)
+const EditorImage = Image.extend({
+  addNodeView() {
+    return ({ node }) => {
+      const dom = document.createElement('span')
+      const img = document.createElement('img')
+      img.alt = node.attrs.alt || ''
+      if (node.attrs.title) img.title = node.attrs.title
+      dom.append(img)
+      if (isProviderFileURL(node.attrs.src)) {
+        img.dataset.protectedSrc = node.attrs.src
+        void hydrateProtectedFileImages(dom)
+      } else {
+        img.src = node.attrs.src
+      }
+      return { dom, ignoreMutation: () => true }
+    }
+  },
+})
 const mode = ref('rich')
 const linkOpen = ref(false)
 const linkURL = ref('')
 const linkType = ref<'link' | 'image'>('link')
 const editor = useEditor({
-  extensions: [StarterKit.configure({ link: { openOnClick: false } }), Markdown, Image, TableKit],
+  extensions: [StarterKit.configure({ link: { openOnClick: false } }), Markdown, EditorImage, TableKit],
   content: props.modelValue,
   contentType: 'markdown',
   editable: !props.disabled,
   editorProps: {
     attributes: { role: 'textbox', 'aria-label': '标准答案富文本', 'aria-multiline': 'true' },
     transformPastedHTML: html => DOMPurify.sanitize(html),
-    handlePaste: (_view, event) => {
-      if (event.clipboardData?.files.length) {
-        MessagePlugin.warning('请使用“图片”按钮插入可长期访问的图片链接')
-        return true
-      }
-      return false
+    handleDOMEvents: {
+      paste(view, event) {
+        if (locked.value) return false
+        let { from, to } = view.state.selection
+        return paste(event, reference => {
+          const current = editor.value
+          if (!current || current.isDestroyed) return
+          current.chain().insertContentAt({ from, to }, {
+            type: 'image', attrs: { src: reference, alt: '图片' },
+          }).run()
+          from = to = current.state.selection.to
+        })
+      },
     },
     handleDrop: (_view, event) => Boolean(event.dataTransfer?.files.length),
   },
@@ -73,7 +104,7 @@ watch(() => props.modelValue, value => {
   }
 })
 // Locking controls during a request must not serialize or modify the draft.
-watch(() => props.disabled, value => editor.value?.setEditable(!value, false))
+watch(locked, value => editor.value?.setEditable(!value, false))
 const tools = [
   { label: '撤销', text: '↶', run: () => editor.value?.chain().focus().undo().run() },
   { label: '重做', text: '↷', run: () => editor.value?.chain().focus().redo().run() },

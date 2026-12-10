@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ref, watch, computed } from 'vue'
+import { ref, watch, computed, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { getSyncLogs, type SyncLog, type SyncItemError } from '@/api/datasource'
 
 const props = defineProps<{
   dataSourceId: string
   dataSourceName?: string
+  knowledgeBaseId?: string
 }>()
 const visible = defineModel<boolean>('visible', { default: false })
 const { t } = useI18n()
@@ -16,13 +17,21 @@ const loadingMore = ref(false)
 const hasMore = ref(false)
 const expandedId = ref('')
 const pageSize = 50
+const loadError = ref('')
+let pollTimer: ReturnType<typeof setTimeout> | undefined
+function stopPolling() { if (pollTimer) clearTimeout(pollTimer); pollTimer = undefined }
+onBeforeUnmount(stopPolling)
+const stages: Record<string, string> = { queued: '等待执行', reading: '搜索并核对微盘文件', syncing: '同步文档', parsing: '等待解析可用', finished: '处理结束' }
+const itemStates: Record<string, string> = { syncing: '正在入库', parsing: '正在解析', ready: '解析完成，可用于问答', unchanged: '未变化，已可用', failed: '失败' }
+const actions: Record<string, string> = { read: '读取', created: '新增', updated: '更新', unchanged: '未变化' }
 
-async function fetchLogs(reset = true) {
+async function fetchLogs(reset = true, silent = false) {
   if (!props.dataSourceId) return
 
-  if (reset) {
+  stopPolling()
+  if (reset && !silent) {
     loading.value = true
-  } else {
+  } else if (!reset) {
     loadingMore.value = true
   }
 
@@ -30,19 +39,28 @@ async function fetchLogs(reset = true) {
     const offset = reset ? 0 : logs.value.length
     const res = await getSyncLogs(props.dataSourceId, pageSize, offset)
     const items = res?.data || res || []
-    logs.value = reset ? items : [...logs.value, ...items]
-    hasMore.value = items.length === pageSize
-  } catch { /* ignore */ }
+    const previousLatestId = logs.value[0]?.id
+    if (reset && silent) {
+      const incomingIds = new Set(items.map((item: SyncLog) => item.id))
+      logs.value = [...items, ...logs.value.filter(item => !incomingIds.has(item.id))]
+    } else {
+      logs.value = reset ? items : [...logs.value, ...items]
+      hasMore.value = items.length === pageSize
+    }
+    loadError.value = ''
+    if ((reset && !silent) || (silent && previousLatestId !== items[0]?.id)) expandedId.value = items[0]?.id || ''
+  } catch { loadError.value = '同步记录刷新失败，请重试' }
 
   if (reset) {
     loading.value = false
   } else {
     loadingMore.value = false
   }
+  if (visible.value) pollTimer = setTimeout(() => fetchLogs(true, true), logs.value.some(log => log.status === 'running') ? 3000 : 15000)
 }
 
 watch(visible, (v) => {
-  if (!v) return
+  if (!v) { stopPolling(); return }
   expandedId.value = ''
   fetchLogs(true)
 })
@@ -174,7 +192,7 @@ const groupedLogs = computed(() => {
 <template>
   <t-drawer
     v-model:visible="visible"
-    size="480px"
+    size="680px"
     destroy-on-close
     class="ds-logs-drawer"
   >
@@ -183,20 +201,19 @@ const groupedLogs = computed(() => {
         <span class="logs-drawer-title">
           {{ props.dataSourceName ? `${t('datasource.syncHistory')} · ${props.dataSourceName}` : t('datasource.syncHistory') }}
         </span>
-        <t-tooltip :content="t('datasource.refreshLogs')">
           <t-button
             size="small"
             variant="text"
-            shape="square"
             :loading="loading"
-            @click="fetchLogs"
+            @click="fetchLogs(true)"
           >
             <template #icon><t-icon name="refresh" /></template>
+            刷新记录
           </t-button>
-        </t-tooltip>
       </div>
     </template>
 
+    <t-alert v-if="loadError" theme="warning" :message="loadError" />
     <div v-if="loading" style="text-align:center;padding:60px"><t-loading /></div>
 
     <div v-else-if="logs.length === 0" class="logs-empty">
@@ -209,7 +226,7 @@ const groupedLogs = computed(() => {
       <div class="logs-summary">
         <div class="summary-stat">
           <span class="stat-num">{{ stats.total }}</span>
-          <span class="stat-label">{{ t('datasource.logSummary.total') }}</span>
+          <span class="stat-label">已加载记录</span>
         </div>
         <div class="summary-stat">
           <span class="stat-num success">{{ stats.success }}</span>
@@ -221,7 +238,7 @@ const groupedLogs = computed(() => {
         </div>
         <div class="summary-stat">
           <span class="stat-num">{{ stats.totalItems }}</span>
-          <span class="stat-label">{{ t('datasource.logSummary.items') }}</span>
+          <span class="stat-label">新增 / 更新文档次数</span>
         </div>
       </div>
 
@@ -247,6 +264,7 @@ const groupedLogs = computed(() => {
             <!-- Content -->
             <div class="tl-content">
               <div class="tl-header">
+                <span v-if="log.result?.trigger" class="tl-time">{{ log.result.trigger === 'manual' ? '手动同步' : '定时同步' }}</span>
                 <span class="tl-status" :style="{ color: statusColor(log.status) }">
                   {{ t(`datasource.logStatus.${log.status}`) }}
                 </span>
@@ -256,15 +274,37 @@ const groupedLogs = computed(() => {
 
               <!-- Pills -->
               <div v-if="hasPills(log)" class="tl-pills">
-                <span v-if="log.items_created > 0" class="pill created">+{{ log.items_created }}</span>
-                <span v-if="log.items_updated > 0" class="pill updated">~{{ log.items_updated }}</span>
-                <span v-if="log.items_deleted > 0" class="pill deleted">-{{ log.items_deleted }}</span>
-                <span v-if="log.items_skipped > 0" class="pill skipped">{{ log.items_skipped }} {{ t('datasource.logMetric.skipped') }}</span>
+                <span v-if="log.items_created > 0" class="pill created">新增 {{ log.items_created }} 份</span>
+                <span v-if="log.items_updated > 0" class="pill updated">更新 {{ log.items_updated }} 份</span>
+                <span v-if="log.items_deleted > 0" class="pill deleted">删除 {{ log.items_deleted }} 份</span>
+                <span v-if="log.items_skipped > 0" class="pill skipped">{{ log.result?.stage ? '未变化' : t('datasource.logMetric.skipped') }} {{ log.items_skipped }} 份</span>
                 <span v-if="log.items_failed > 0" class="pill failed">{{ log.items_failed }} {{ t('datasource.logMetric.failed') }}</span>
               </div>
 
+              <div v-if="expandedId !== log.id && log.result?.items?.length" class="tl-document-preview">
+                <div v-for="item in log.result.items.slice(0, 3)" :key="item.external_id" :title="item.path">{{ item.title }} · {{ item.status === 'failed' ? '失败' : (actions[item.action] || item.action) }}</div>
+                <div v-if="log.result.items.length > 3">另有 {{ log.result.items.length - 3 }} 份文档</div>
+              </div>
+              <t-button variant="text" size="small" class="tl-expand" :aria-expanded="expandedId === log.id" @click.stop="toggleExpand(log.id)">{{ expandedId === log.id ? '收起明细' : '查看文档明细' }}</t-button>
+
               <!-- Expanded -->
               <div v-if="expandedId === log.id" class="tl-detail" @click.stop>
+                <div v-if="log.result?.discovery" class="discovery-summary">
+                  <strong>搜索范围核对</strong>
+                  <div>已请求 {{ log.result.discovery.queries }} 次，发现 {{ log.result.discovery.found }} 份不同文件；确认位于配置目录 {{ log.result.discovery.matched }} 份，其中补搜找回 {{ log.result.discovery.recovered }} 份。</div>
+                  <div v-if="log.result.discovery.keywords?.length">补搜关键词：{{ log.result.discovery.keywords.join('、') }}</div>
+                  <div v-if="log.result.discovery.unlocated">{{ log.result.discovery.unlocated }} 份搜索结果仍无法确认所在目录，未导入；这些文件不一定属于本同步目录。</div>
+                  <div v-if="log.result.discovery.lookup_limit_reached">名称复查已达到本次上限，请补充关键词后重试。</div>
+                  <div v-if="!log.result.discovery.complete">搜索不保证目录清单完整。“成功”仅表示已发现的文档处理成功，请结合微盘实际目录核对。</div>
+                </div>
+                <div v-if="log.result?.stage" class="detail-row"><span class="detail-label">当前进度</span><span>{{ stages[log.result.stage] || log.result.stage }} · {{ log.items_created + log.items_updated + log.items_skipped + log.items_failed }}/{{ log.items_total }} 份</span></div>
+                <strong v-if="log.result?.items?.length">文档明细（{{ log.result.items.length }} 份）</strong>
+                <div v-for="item in log.result?.items || []" :key="item.external_id" class="sync-document">
+                  <strong>{{ item.title }}</strong><div class="document-path">{{ item.path }}</div>
+                  <div>{{ item.action === 'unchanged' ? (itemStates[item.status] || item.status) : `${actions[item.action] || item.action} · ${itemStates[item.status] || item.status}` }}</div>
+                  <div v-if="item.error" class="tl-error">{{ item.error }}</div>
+                  <router-link v-if="item.knowledge_id && knowledgeBaseId" :to="{ path: `/platform/knowledge-bases/${knowledgeBaseId}`, query: { knowledge_id: item.knowledge_id } }" target="_blank" class="document-link">查看知识库文档</router-link>
+                </div>
                 <div class="detail-row">
                   <span class="detail-label">{{ t('datasource.logDetail.startTime') }}</span>
                   <span>{{ formatTime(log.started_at) }}</span>
@@ -323,6 +363,11 @@ const groupedLogs = computed(() => {
 </template>
 
 <style scoped>
+.discovery-summary{padding:12px;background:var(--td-warning-color-light);border-radius:var(--app-radius-sm);font-size:var(--app-text-md);line-height:1.8;overflow-wrap:anywhere}
+.sync-document{padding:12px 0;border-bottom:1px solid var(--td-border-level-1-color);line-height:1.6;overflow-wrap:anywhere}.document-path{font-size:var(--app-text-sm);color:var(--td-text-color-secondary)}
+.document-link { color: var(--td-brand-color); font-size: var(--app-text-md); }
+.tl-document-preview { margin-top: 10px; font-size: var(--app-text-md); color: var(--td-text-color-secondary); line-height: 1.7; overflow-wrap: anywhere; }
+.tl-expand { margin-top: 8px; }
 .logs-empty {
   display: flex;
   flex-direction: column;

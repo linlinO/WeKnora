@@ -106,9 +106,7 @@ func (p *PluginMerge) selectInputResults(ctx context.Context, chatManage *types.
 		"reason": "empty_rerank_result",
 	})
 	result := chatManage.SearchResult
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].Score > result[j].Score
-	})
+	sortSearchResultsDeterministically(result)
 	return result
 }
 

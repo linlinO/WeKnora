@@ -28,7 +28,7 @@
             <div v-if="!proposal" class="actions"><t-button :loading="busy" @click="createDraft">创建纠错草稿</t-button></div>
             <template v-else>
               <p class="muted">草稿状态：{{ proposalStatusLabel(proposal.status) }}。请核实业务事实后发布。</p>
-              <FeedbackAnswerEditor :key="proposal.id" v-model="answer" :disabled="busy" />
+              <FeedbackAnswerEditor :key="proposal.id" v-model="answer" :kb-id="kbID" :disabled="busy" @uploading="imageUploading = $event" />
               <p v-if="dirty" class="changed-notice">答案有未保存的修改{{ regression ? '，原测试结果已过期，请重新测试' : '' }}。</p>
               <t-alert v-if="proposal.conflict_summary" theme="warning" :message="proposal.conflict_summary" />
               <t-checkbox v-if="proposal.conflict_status === 'confirmed'" v-model="confirmConflict" :disabled="busy">已核对冲突，确认以本次答案替代旧纠错版本</t-checkbox>
@@ -39,7 +39,7 @@
             <t-button variant="text" :disabled="busy" @click="review('ignore')">忽略该反馈</t-button>
           </section>
           <section v-if="selected.status === 'resolved'" class="detail-section"><h3>发布记录</h3><p>纠错知识：{{ selected.correction_knowledge_id }}</p>
-            <details v-if="proposal?.candidate_answer" class="original-answer" open><summary>已发布的标准答案</summary><div class="answer-markdown" v-html="publishedHTML" /></details>
+            <details v-if="proposal?.candidate_answer" class="original-answer" open><summary>已发布的标准答案</summary><div class="answer-markdown" ref="publishedRoot" v-html="publishedHTML" /></details>
             <p v-if="proposal?.supersedes_knowledge_id">替代旧版本：{{ proposal.supersedes_knowledge_id }}</p><p v-else>新增纠错知识；原始上传文档保持不变。</p>
             <KnowledgeReplayPanel v-if="proposal?.status==='published'" :proposal="proposal" :answer="proposal.candidate_answer" live :disabled="busy"/>
             <t-button v-if="proposal?.supersedes_knowledge_id && proposal.status === 'published'" variant="outline" theme="warning" :disabled="busy" @click="rollbackOpen = true">回滚此版本</t-button></section>
@@ -60,7 +60,7 @@ import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { marked } from 'marked'
-import { sanitizeHTML } from '@/utils/security'
+import { hydrateProtectedFileImages, sanitizeHTML } from '@/utils/security'
 import { useAuthStore } from '@/stores/auth'
 import { useUIStore } from '@/stores/ui'
 import FeedbackAnswerEditor from '@/components/FeedbackAnswerEditor.vue'
@@ -71,7 +71,8 @@ import { getAnswerFeedback, reviewAnswerFeedback, setFeedbackReporterName, creat
   type AnswerFeedback, type KnowledgeEvolutionProposal, type KnowledgeRegressionRun } from '@/api/answer-feedback'
 import { feedbackStatuses as statusOptions } from './feedbackListState'
 const auth = useAuthStore(), route = useRoute(), router = useRouter()
-const detailLoading = ref(false), busy = ref(false), error = ref('')
+const detailLoading = ref(false), processing = ref(false), imageUploading = ref(false), error = ref('')
+const busy = computed(() => processing.value || imageUploading.value)
 const selected = ref<AnswerFeedback | null>(null), proposal = ref<KnowledgeEvolutionProposal | null>(null)
 const regression = ref<KnowledgeRegressionRun | null>(null)
 const references = ref<Array<{ knowledge_id?: string; knowledge_title?: string; content?: string }>>([])
@@ -87,6 +88,9 @@ const correctionEnabled = computed(() => !!selected.value && ['pending', 'correc
   (selected.value.rating === 'not_useful' || selected.value.status === 'correcting') && !['published', 'publishing', 'rejected'].includes(proposal.value?.status || ''))
 const originalHTML = computed(() => sanitizeHTML(marked.parse(selected.value?.answer || '', { async: false }) as string))
 const publishedHTML = computed(() => sanitizeHTML(marked.parse(proposal.value?.candidate_answer || '', { async: false }) as string))
+
+const publishedRoot = ref<HTMLElement>()
+watch([publishedRoot, publishedHTML], () => hydrateProtectedFileImages(publishedRoot.value), { flush: 'post' })
 
 async function loadKBs() {
   try { const result: any = await listKnowledgeBases(); knowledgeBases.value = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [] }
@@ -124,8 +128,8 @@ function backToList() { return router.push({ name: 'answerFeedback', query: rout
 onBeforeRouteLeave(() => canLeave())
 async function perform(action: () => Promise<void>) {
   if (busy.value) return
-  busy.value = true
-  try { await action() } catch (err: any) { MessagePlugin.error(err?.message || '操作失败') } finally { busy.value = false }
+  processing.value = true
+  try { await action() } catch (err: any) { MessagePlugin.error(err?.message || '操作失败') } finally { processing.value = false }
 }
 async function createDraft() {
   if (!selected.value || !kbID.value) { MessagePlugin.warning('请选择目标知识库'); return }

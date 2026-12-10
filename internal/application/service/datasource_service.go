@@ -69,6 +69,15 @@ func (s *DataSourceService) CreateDataSource(ctx context.Context, ds *types.Data
 	if ds == nil {
 		return nil, datasource.ErrDataSourceInvalid
 	}
+	if ds.Type == types.ConnectorTypeWecomDrive {
+		if ds.SyncSchedule == "" {
+			ds.SyncSchedule = "CRON_TZ=Asia/Shanghai 0 0 1 * * *"
+		}
+		ds.SyncDeletions = false
+		if err := datasource.ValidateSchedule(ds.SyncSchedule); err != nil {
+			return nil, fmt.Errorf("同步时间格式错误: %w", err)
+		}
+	}
 
 	// Validate knowledge base exists
 	kb, err := s.kbService.GetKnowledgeBaseByID(ctx, ds.KnowledgeBaseID)
@@ -209,6 +218,17 @@ func (s *DataSourceService) UpdateDataSource(ctx context.Context, ds *types.Data
 		configActuallyChanged = !reflect.DeepEqual(*mergedCfg, *existingParsedCfg)
 	}
 	hasCreds := mergedCfg != nil && mergedCfg.HasConfiguredCredentials(ds.Type)
+	if ds.Type == types.ConnectorTypeWecomDrive {
+		ds.SyncDeletions = false
+		if err := datasource.ValidateSchedule(ds.SyncSchedule); err != nil {
+			return nil, fmt.Errorf("同步时间格式错误: %w", err)
+		}
+		if running, e := s.syncLogRepo.HasRunningSync(ctx, ds.ID); e != nil {
+			return nil, e
+		} else if running {
+			return nil, fmt.Errorf("请等待当前同步结束后再修改目录或机器人连接")
+		}
+	}
 	if hasCreds && (ds.Type != existing.Type || configActuallyChanged) {
 		if err := s.validateDataSourceConfig(ctx, ds); err != nil {
 			return nil, err
@@ -472,6 +492,9 @@ func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types
 		Status:       types.SyncLogStatusRunning,
 		StartedAt:    time.Now().UTC(),
 	}
+	if ds.Type == types.ConnectorTypeWecomDrive {
+		syncLog.Result = types.JSON(`{"trigger":"manual","stage":"queued"}`)
+	}
 
 	if err := s.syncLogRepo.Create(ctx, syncLog); err != nil {
 		logger.Errorf(ctx, "failed to create sync log: %v", err)
@@ -490,8 +513,12 @@ func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types
 	langfuse.InjectTracing(ctx, payload)
 
 	payloadJSON, _ := json.Marshal(payload)
+	retries := 5
+	if ds.Type == types.ConnectorTypeWecomDrive {
+		retries = 0
+	}
 	task := asynq.NewTask(types.TypeDataSourceSync, payloadJSON,
-		asynq.Queue(types.QueueSync), asynq.MaxRetry(5), asynq.Timeout(2*time.Hour))
+		asynq.Queue(types.QueueSync), asynq.MaxRetry(retries), asynq.Timeout(2*time.Hour))
 
 	info, err := s.taskEnqueuer.Enqueue(task)
 	if err != nil {
@@ -670,6 +697,12 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 	// Surface the KB's multimodal/VLM state to the connector so it only extracts
 	// embedded images for OCR when the KB can actually ingest them (never persisted).
 	config.MultimodalEnabled = kb.IsMultimodalEnabled()
+	if ds.Type == types.ConnectorTypeWecomDrive {
+		if syncLog.Status == types.SyncLogStatusCanceled {
+			return nil
+		}
+		return s.processWecomSync(ctx, connector, ds, syncLog, config, payload, wasPaused)
+	}
 
 	// Streaming path: connectors that support it interleave fetch→ingest→
 	// checkpoint so a large sync bounds memory and resumes after a timeout

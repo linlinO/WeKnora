@@ -65,6 +65,9 @@ func TestConfirmedFactsSurviveFollowupExtraction(t *testing.T) {
 func TestStoredFactsRoundtripAndLegacyInput(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "state.db")), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	require.NoError(t, db.AutoMigrate(&State{}))
 	store := Store{DB: db}
 	s := State{Key: "roundtrip", Input: "KE升级失败", Facts: map[string]string{"component": "KE"}, Missing: "symptom"}
@@ -82,6 +85,9 @@ func TestStoredFactsRoundtripAndLegacyInput(t *testing.T) {
 func TestScopeTTLAndTopicReset(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "state.db")), &gorm.Config{})
 	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	require.NoError(t, db.AutoMigrate(&State{}))
 	store := Store{DB: db}
 	ctx := context.Background()

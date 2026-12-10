@@ -21,6 +21,29 @@ import (
 	"github.com/hibiken/asynq"
 )
 
+// SaveEditorImage persists the bytes separately so drafts and retrieval chunks
+// contain a short reference. Manual knowledge claims it when the body is saved.
+func (s *knowledgeService) SaveEditorImage(ctx context.Context, kb *types.KnowledgeBase, data []byte, filename string) (string, error) {
+	tenant, err := s.tenantService.GetTenantByID(ctx, kb.TenantID)
+	if err != nil {
+		return "", err
+	}
+	ctx = context.WithValue(ctx, types.TenantInfoContextKey, tenant)
+	if err := s.checkStorageEngineConfigured(ctx, kb); err != nil {
+		return "", err
+	}
+	storage := s.resolveFileService(ctx, kb)
+	ref, err := storage.SaveBytes(ctx, data, kb.TenantID, filename, false)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := types.ParseResourcePath(ref); !ok {
+		_ = storage.DeleteFile(ctx, ref)
+		return "", fmt.Errorf("editor images require catalog-backed storage")
+	}
+	return ref, nil
+}
+
 // CreateKnowledgeFromFile creates a knowledge entry from an uploaded file
 func (s *knowledgeService) CreateKnowledgeFromFile(ctx context.Context,
 	kbID string, file *multipart.FileHeader, metadata map[string]string, enableMultimodel *bool, customFileName string, tagIDs []string, channel string,

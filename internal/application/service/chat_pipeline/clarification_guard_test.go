@@ -14,6 +14,9 @@ import (
 func TestClarificationMultiTurnAndIsolation(t *testing.T) {
 	db, e := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "guard.db")), &gorm.Config{})
 	require.NoError(t, e)
+	sqlDB, e := db.DB()
+	require.NoError(t, e)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
 	require.NoError(t, db.AutoMigrate(&clarification.State{}))
 	model := &visionProbeChat{}
 	p := &PluginClarificationGuard{models: &stubModelService{model: model}, store: clarification.Store{DB: db}}

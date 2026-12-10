@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
@@ -90,7 +91,7 @@ func (s *Scheduler) AddOrUpdate(ds *types.DataSource) error {
 		delete(s.entries, ds.ID)
 	}
 
-	if ds.Status != types.DataSourceStatusActive || ds.SyncSchedule == "" {
+	if !scheduledSourceEnabled(ds) || ds.SyncSchedule == "" {
 		return nil
 	}
 
@@ -141,13 +142,13 @@ func (s *Scheduler) triggerSync(dataSourceID string, tenantID uint64) {
 	ctx := context.Background()
 
 	ds, err := s.dsRepo.FindByID(ctx, dataSourceID)
-	if err != nil || ds == nil || ds.Status != types.DataSourceStatusActive {
+	if err != nil || ds == nil || !scheduledSourceEnabled(ds) {
 		logger.Infof(ctx, "[Scheduler] skipping sync for ds=%s (not active or not found)", dataSourceID)
 		return
 	}
 
 	// Layer 1: prevent overlap with a still-running sync
-	if running, _ := s.syncLogRepo.HasRunningSync(ctx, dataSourceID); running {
+	if running, checkErr := s.syncLogRepo.HasRunningSync(ctx, dataSourceID); checkErr != nil || (running && ds.Type != types.ConnectorTypeWecomDrive) {
 		logger.Infof(ctx, "[Scheduler] skipping sync for ds=%s (previous sync still running)", dataSourceID)
 		return
 	}
@@ -157,6 +158,9 @@ func (s *Scheduler) triggerSync(dataSourceID string, tenantID uint64) {
 		TenantID:     tenantID,
 		Status:       types.SyncLogStatusRunning,
 		StartedAt:    time.Now().UTC(),
+	}
+	if ds.Type == types.ConnectorTypeWecomDrive {
+		syncLog.Result = types.JSON(`{"trigger":"schedule","stage":"queued"}`)
 	}
 	if err := s.syncLogRepo.Create(ctx, syncLog); err != nil {
 		logger.Errorf(ctx, "[Scheduler] failed to create sync log for ds=%s: %v", dataSourceID, err)
@@ -177,9 +181,13 @@ func (s *Scheduler) triggerSync(dataSourceID string, tenantID uint64) {
 	// Layer 2: deterministic TaskID — all instances in the same minute produce the same ID
 	taskID := fmt.Sprintf("dssync:%s:%s", dataSourceID, time.Now().UTC().Truncate(time.Minute).Format("200601021504"))
 
+	retries := 5
+	if ds.Type == types.ConnectorTypeWecomDrive {
+		retries = 0
+	}
 	_, err = s.taskEnqueuer.Enqueue(task,
 		asynq.Queue(types.QueueSync),
-		asynq.MaxRetry(5),
+		asynq.MaxRetry(retries),
 		asynq.Timeout(2*time.Hour),
 		asynq.TaskID(taskID),
 	)
@@ -203,6 +211,18 @@ func (s *Scheduler) triggerSync(dataSourceID string, tenantID uint64) {
 	}
 
 	logger.Infof(ctx, "[Scheduler] sync task enqueued for ds=%s syncLog=%s", dataSourceID, syncLog.ID)
+}
+
+func scheduledSourceEnabled(ds *types.DataSource) bool {
+	return ds.Status == types.DataSourceStatusActive || (ds.Type == types.ConnectorTypeWecomDrive && ds.Status == types.DataSourceStatusError)
+}
+
+func ValidateSchedule(schedule string) error {
+	if schedule == "" {
+		return nil
+	}
+	_, err := cron.NewParser(cron.Second | cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor).Parse(schedule)
+	return err
 }
 
 // EntryCount returns the number of active cron entries (for testing/monitoring).

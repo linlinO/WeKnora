@@ -38,6 +38,7 @@ const (
 	ConnectorTypeRSS         = "rss"
 	ConnectorTypeGitLab      = "gitlab"
 	ConnectorTypeIMA         = "ima"
+	ConnectorTypeWecomDrive  = "wecom_drive"
 
 	// Sync modes
 	SyncModeIncremental = "incremental"
@@ -248,6 +249,10 @@ func (d DataSourceConfig) HasCredentials() bool {
 // stored. RSS feed URLs are non-secret configuration (settings); only
 // auth_headers count as credentials for that connector.
 func (d DataSourceConfig) HasConfiguredCredentials(connectorType string) bool {
+	if connectorType == ConnectorTypeWecomDrive {
+		id, _ := d.Settings["im_channel_id"].(string)
+		return id != ""
+	}
 	if len(d.Credentials) == 0 {
 		return false
 	}
@@ -416,6 +421,10 @@ type SyncCursor struct {
 
 // SyncResult summarizes the outcome of a sync operation
 type SyncResult struct {
+	Discovery *SyncDiscoveryResult `json:"discovery,omitempty"`
+	Trigger   string               `json:"trigger,omitempty"`
+	Stage     string               `json:"stage,omitempty"`
+	Items     []SyncDocumentResult `json:"items,omitempty"`
 	// Total items processed
 	Total int `json:"total"`
 
@@ -443,6 +452,30 @@ type SyncResult struct {
 
 	// Updated cursor for next incremental sync
 	NextCursor *SyncCursor `json:"next_cursor,omitempty"`
+}
+
+// SyncDiscoveryResult distinguishes discovered documents from a complete inventory.
+// Search APIs cannot attest that every file in a directory was returned.
+type SyncDiscoveryResult struct {
+	Queries            int      `json:"queries"`
+	Found              int      `json:"found"`
+	Matched            int      `json:"matched"`
+	Recovered          int      `json:"recovered"`
+	Unlocated          int      `json:"unlocated"`
+	LookupLimitReached bool     `json:"lookup_limit_reached"`
+	Complete           bool     `json:"complete"`
+	Keywords           []string `json:"keywords"`
+}
+
+// SyncDocumentResult records the outcome through primary parsing, not merely upload.
+type SyncDocumentResult struct {
+	ExternalID  string `json:"external_id"`
+	Title       string `json:"title"`
+	Path        string `json:"path"`
+	KnowledgeID string `json:"knowledge_id,omitempty"`
+	Action      string `json:"action"`
+	Status      string `json:"status"`
+	Error       string `json:"error,omitempty"`
 }
 
 // SyncItemError is one user-facing failure sample. It carries a stable i18n

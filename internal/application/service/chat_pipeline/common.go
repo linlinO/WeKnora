@@ -56,6 +56,10 @@ func prepareChatModel(ctx context.Context, modelService interfaces.ModelService,
 		ReasoningEffort:     effort,
 		PromptCacheKey:      chatManage.SessionID,
 	}
+	if chatManage.IncidentActive {
+		opt.Temperature = 0
+		opt.TemperatureSet = true
+	}
 	if level, requested := opt.Reasoning(); requested {
 		pipelineInfo(ctx, "Stream", "thinking_option", map[string]interface{}{
 			"enabled": level.Enabled(),

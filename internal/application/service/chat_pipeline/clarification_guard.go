@@ -20,6 +20,8 @@ type PluginClarificationGuard struct {
 	store  clarification.Store
 }
 
+var errIncompleteReadiness = errors.New("incomplete readiness assessment")
+
 func NewPluginClarificationGuard(events *EventManager, models interfaces.ModelService, db *gorm.DB) *PluginClarificationGuard {
 	p := &PluginClarificationGuard{models: models, store: clarification.Store{DB: db}}
 	events.Register(p)
@@ -44,7 +46,7 @@ func (p *PluginClarificationGuard) OnEvent(ctx context.Context, kind types.Event
 	}
 	return p.checkEvidence(ctx, cm, next)
 }
-func (p *PluginClarificationGuard) call(ctx context.Context, cm *types.ChatManage, prompt string, input any, out any) error {
+func (p *PluginClarificationGuard) call(ctx context.Context, cm *types.ChatManage, purpose, prompt string, input any, out any) error {
 	callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	id := cm.QueryUnderstandModelID
@@ -57,12 +59,12 @@ func (p *PluginClarificationGuard) call(ctx context.Context, cm *types.ChatManag
 	}
 	data, _ := json.Marshal(input)
 	off := false
-	response, err := model.Chat(types.WithLLMCallMetadata(callCtx, "question_readiness", ""), []chat.Message{{Role: "system", Content: prompt}, {Role: "user", Content: string(data)}}, &chat.ChatOptions{Temperature: 0, MaxCompletionTokens: 2048, Thinking: &off})
+	response, err := model.Chat(types.WithLLMCallMetadata(callCtx, purpose, ""), []chat.Message{{Role: "system", Content: prompt}, {Role: "user", Content: string(data)}}, &chat.ChatOptions{Temperature: 0, TemperatureSet: true, MaxCompletionTokens: 2048, Thinking: &off})
 	if err != nil {
 		return err
 	}
 	if response == nil || response.FinishReason == "length" || response.FinishReason == types.FinishReasonIncomplete {
-		return errors.New("incomplete readiness assessment")
+		return errIncompleteReadiness
 	}
 	content := strings.TrimSpace(response.Content)
 	fence := strings.Repeat(string(rune(96)), 3)
@@ -92,7 +94,12 @@ func (p *PluginClarificationGuard) assess(ctx context.Context, cm *types.ChatMan
 		return p.unavailable(cm)
 	}
 	var a clarification.Assessment
-	if err = p.call(ctx, cm, clarification.AssessmentPrompt, map[string]any{"current": current, "previous": old.Input, "missing": old.Missing}, &a); err != nil {
+	cm.IncidentRepeated = len(old.Facts) > 0 && clarification.IsRepeatedInput(current, old.Input)
+	if cm.IncidentRepeated {
+		// A repeated turn supplies no new facts. Keep the verified extraction
+		// instead of asking the model to reinterpret it on every retry.
+		a = clarification.Assessment{Mode: "incident", Relation: "continue", Facts: old.Facts}
+	} else if err = p.call(ctx, cm, "question_readiness", clarification.AssessmentPrompt, map[string]any{"current": current, "previous": clarification.NormalizeIncidentInput(old.Input), "missing": old.Missing}, &a); err != nil {
 		pipelineWarn(ctx, "Clarification", "assessment_unavailable", map[string]interface{}{"session_id": cm.SessionID})
 		return p.unavailable(cm)
 	}
@@ -101,7 +108,7 @@ func (p *PluginClarificationGuard) assess(ctx context.Context, cm *types.ChatMan
 		pipelineWarn(ctx, "Clarification", "invalid_assessment", map[string]interface{}{"session_id": cm.SessionID, "reason": err.Error()})
 		return p.unavailable(cm)
 	}
-	pipelineInfo(ctx, "Clarification", "assessed", map[string]interface{}{"mode": a.Mode, "relation": a.Relation, "has_previous": old.Input != "", "missing": missing})
+	pipelineInfo(ctx, "Clarification", "assessed", map[string]interface{}{"mode": a.Mode, "relation": a.Relation, "has_previous": old.Input != "", "missing": missing, "repeated": cm.IncidentRepeated, "input_chars": len([]rune(input))})
 	if a.Mode == "general" {
 		if err = p.store.Clear(ctx, cm.IncidentScope); err != nil {
 			return p.unavailable(cm)
@@ -128,7 +135,7 @@ func (p *PluginClarificationGuard) assess(ctx context.Context, cm *types.ChatMan
 	cm.RewriteQuery = input
 	cm.History = nil
 	cm.QuotedContext = ""
-	cm.SummaryConfig.Prompt += "\n故障处理必须符合用户本次明确提供的事实。不能用历史回答、个人记忆或其他案例补齐用户的版本、环境、报错。只使用本次提供的适用资料，缺少处理依据时明确说明，禁止猜测修复命令。"
+	cm.SummaryConfig.Prompt += "\n故障处理必须符合用户本次明确提供的事实。不能用历史回答、个人记忆或其他案例补齐用户的版本、环境、报错。只使用本次提供的适用资料；每条检查步骤、命令和修复建议都必须有资料原文依据，不得补充常识性命令。缺少处理依据时明确说明，不再生成推测性排查步骤。"
 	if len(missing) > 0 {
 		return p.ask(ctx, cm, missing, false)
 	}
@@ -155,14 +162,44 @@ func (p *PluginClarificationGuard) checkEvidence(ctx context.Context, cm *types.
 			break
 		}
 	}
+	// Both attempts share one deadline. Only invalid model output is repaired;
+	// provider failures and cancellations do not trigger an additional request.
+	checkCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	input := map[string]any{"incident": cm.IncidentInput, "facts": cm.IncidentFacts, "sources": numbered}
 	var e clarification.Evidence
-	if err := p.call(ctx, cm, clarification.EvidencePrompt, map[string]any{"incident": cm.IncidentInput, "facts": cm.IncidentFacts, "sources": numbered}, &e); err != nil {
-		return p.unavailable(cm)
-	}
-	ids, missing, err := clarification.ValidateEvidence(e, sources, cm.IncidentFacts)
-	if err != nil {
-		pipelineWarn(ctx, "Clarification", "invalid_evidence", map[string]interface{}{"session_id": cm.SessionID, "reason": err.Error()})
-		return p.unavailable(cm)
+	var ids []int
+	var missing []string
+	for attempt := 1; attempt <= 2; attempt++ {
+		e = clarification.Evidence{}
+		err := p.call(checkCtx, cm, "evidence_readiness", clarification.EvidencePrompt, input, &e)
+		if err == nil {
+			ids, missing, err = clarification.ValidateEvidence(e, sources, cm.IncidentFacts)
+		}
+		if err == nil {
+			pipelineInfo(ctx, "Clarification", "evidence_checked", map[string]interface{}{
+				"session_id": cm.SessionID, "attempt": attempt, "decision": e.Decision,
+				"source_count": len(sources), "match_count": len(ids), "missing": missing,
+			})
+			break
+		}
+		feedback := evidenceValidationFeedback(err)
+		fields := map[string]interface{}{"session_id": cm.SessionID, "attempt": attempt, "source_count": len(sources)}
+		if feedback == nil {
+			fields["reason"] = "model_call_failed"
+			pipelineWarn(ctx, "Clarification", "evidence_unavailable", fields)
+			return p.unavailable(cm)
+		}
+		fields["reason"] = feedback.Code
+		fields["index"] = feedback.Index
+		fields["field"] = feedback.Field
+		fields["source"] = feedback.Source
+		pipelineWarn(ctx, "Clarification", "invalid_evidence", fields)
+		if attempt == 2 || checkCtx.Err() != nil {
+			return p.unavailable(cm)
+		}
+		input["previous_assessment"] = e
+		input["validation_feedback"] = feedback
 	}
 	if e.Decision == "clarify" {
 		return p.ask(ctx, cm, missing, true)
@@ -177,16 +214,35 @@ func (p *PluginClarificationGuard) checkEvidence(ctx context.Context, cm *types.
 		filtered = append(filtered, cm.MergeResult[i])
 	}
 	cm.MergeResult = filtered
-	if err = p.save(ctx, cm, nil, 0); err != nil {
+	if err := p.save(ctx, cm, nil, 0); err != nil {
 		return p.unavailable(cm)
 	}
 	return next()
 }
+
+func evidenceValidationFeedback(err error) *clarification.EvidenceValidationError {
+	var validation *clarification.EvidenceValidationError
+	if errors.As(err, &validation) {
+		return validation
+	}
+	var syntax *json.SyntaxError
+	var fieldType *json.UnmarshalTypeError
+	if errors.As(err, &syntax) || errors.As(err, &fieldType) {
+		return &clarification.EvidenceValidationError{Code: "invalid_json"}
+	}
+	if errors.Is(err, errIncompleteReadiness) {
+		return &clarification.EvidenceValidationError{Code: "incomplete_output"}
+	}
+	return nil
+}
+
 func (p *PluginClarificationGuard) save(ctx context.Context, cm *types.ChatManage, missing []string, rounds int) error {
 	return p.store.Save(ctx, clarification.State{Key: cm.IncidentScope, Input: cm.IncidentInput, Facts: cm.IncidentFacts, Missing: strings.Join(missing, ","), Rounds: rounds})
 }
 func (p *PluginClarificationGuard) ask(ctx context.Context, cm *types.ChatManage, missing []string, evidence bool) *PluginError {
-	cm.IncidentRounds++
+	if !cm.IncidentRepeated || cm.IncidentRounds == 0 {
+		cm.IncidentRounds++
+	}
 	if err := p.save(ctx, cm, missing, cm.IncidentRounds); err != nil {
 		return p.unavailable(cm)
 	}
@@ -200,6 +256,6 @@ func (p *PluginClarificationGuard) ask(ctx context.Context, cm *types.ChatManage
 }
 func (p *PluginClarificationGuard) unavailable(cm *types.ChatManage) *PluginError {
 	cm.ReadinessKind = "unavailable"
-	cm.ReadinessReply = "本次问题信息或方案适用性检查未完成，暂不提供可能不适用的处理步骤。请稍后重试；也可以补充具体产品、失败步骤和报错原文后再问。"
+	cm.ReadinessReply = "本次系统检查出现异常，暂时无法可靠判断知识库方案是否适用。请稍后重试；若持续出现，请联系管理员检查服务。"
 	return &PluginError{ErrorType: "readiness_stop", Err: fmt.Errorf("readiness check unavailable")}
 }
