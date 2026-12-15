@@ -174,7 +174,7 @@ type ConnectorMetadata struct {
 // GetConnectorMetadata returns metadata for all available connectors
 // This is used by the frontend to display connector options
 var ConnectorMetadataRegistry = map[string]ConnectorMetadata{
-	types.ConnectorTypeWecomDrive: {Type: types.ConnectorTypeWecomDrive, Name: "企业微信微盘", Description: "同步指定微盘目录中的在线故障报告", Priority: 0, AuthType: "im_channel", Capabilities: []string{"incremental"}},
+	types.ConnectorTypeWecomDriveIM: {Type: types.ConnectorTypeWecomDriveIM, Name: "企业微信微盘（IM自动同步）", Description: "复用企微机器人连接，定时同步指定微盘目录中的在线文档", Priority: 0, AuthType: "im_channel", Capabilities: []string{"incremental"}},
 	types.ConnectorTypeFeishu: {
 		Type:         types.ConnectorTypeFeishu,
 		Name:         "Feishu (飞书)",

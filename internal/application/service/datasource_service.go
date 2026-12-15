@@ -69,7 +69,7 @@ func (s *DataSourceService) CreateDataSource(ctx context.Context, ds *types.Data
 	if ds == nil {
 		return nil, datasource.ErrDataSourceInvalid
 	}
-	if ds.Type == types.ConnectorTypeWecomDrive {
+	if ds.Type == types.ConnectorTypeWecomDriveIM {
 		if ds.SyncSchedule == "" {
 			ds.SyncSchedule = "CRON_TZ=Asia/Shanghai 0 0 1 * * *"
 		}
@@ -218,7 +218,7 @@ func (s *DataSourceService) UpdateDataSource(ctx context.Context, ds *types.Data
 		configActuallyChanged = !reflect.DeepEqual(*mergedCfg, *existingParsedCfg)
 	}
 	hasCreds := mergedCfg != nil && mergedCfg.HasConfiguredCredentials(ds.Type)
-	if ds.Type == types.ConnectorTypeWecomDrive {
+	if ds.Type == types.ConnectorTypeWecomDriveIM {
 		ds.SyncDeletions = false
 		if err := datasource.ValidateSchedule(ds.SyncSchedule); err != nil {
 			return nil, fmt.Errorf("同步时间格式错误: %w", err)
@@ -492,7 +492,7 @@ func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types
 		Status:       types.SyncLogStatusRunning,
 		StartedAt:    time.Now().UTC(),
 	}
-	if ds.Type == types.ConnectorTypeWecomDrive {
+	if ds.Type == types.ConnectorTypeWecomDriveIM {
 		syncLog.Result = types.JSON(`{"trigger":"manual","stage":"queued"}`)
 	}
 
@@ -514,7 +514,7 @@ func (s *DataSourceService) ManualSync(ctx context.Context, dsID string) (*types
 
 	payloadJSON, _ := json.Marshal(payload)
 	retries := 5
-	if ds.Type == types.ConnectorTypeWecomDrive {
+	if ds.Type == types.ConnectorTypeWecomDriveIM {
 		retries = 0
 	}
 	task := asynq.NewTask(types.TypeDataSourceSync, payloadJSON,
@@ -697,7 +697,7 @@ func (s *DataSourceService) ProcessSync(ctx context.Context, task *asynq.Task) e
 	// Surface the KB's multimodal/VLM state to the connector so it only extracts
 	// embedded images for OCR when the KB can actually ingest them (never persisted).
 	config.MultimodalEnabled = kb.IsMultimodalEnabled()
-	if ds.Type == types.ConnectorTypeWecomDrive {
+	if ds.Type == types.ConnectorTypeWecomDriveIM {
 		if syncLog.Status == types.SyncLogStatusCanceled {
 			return nil
 		}

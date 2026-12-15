@@ -121,7 +121,7 @@ func (s *DataSourceService) ingestWecomReport(ctx context.Context, ds *types.Dat
 		}
 		knowledge, err = s.knowledgeService.ReplaceKnowledgeFile(ctx, existing.ID, fh, item.FileName, metadata)
 	} else {
-		knowledge, err = s.knowledgeService.CreateKnowledgeFromFile(ctx, ds.KnowledgeBaseID, fh, metadata, nil, item.FileName, tags, types.ConnectorTypeWecomDrive, nil)
+		knowledge, err = s.knowledgeService.CreateKnowledgeFromFile(ctx, ds.KnowledgeBaseID, fh, metadata, nil, item.FileName, tags, types.ConnectorTypeWecomDriveIM, nil)
 	}
 	var duplicate *types.DuplicateKnowledgeError
 	if errors.As(err, &duplicate) {

@@ -109,7 +109,7 @@ func (r *DataSourceRepository) UpdateSyncState(ctx context.Context, ds *types.Da
 		return errors.New("data source id is empty")
 	}
 	var status any = ds.Status
-	if ds.Type == types.ConnectorTypeWecomDrive {
+	if ds.Type == types.ConnectorTypeWecomDriveIM {
 		status = gorm.Expr("CASE WHEN status = ? THEN status ELSE ? END", types.DataSourceStatusPaused, ds.Status)
 	}
 	if err := r.db.WithContext(ctx).
@@ -145,7 +145,7 @@ func (r *DataSourceRepository) Delete(ctx context.Context, id string) error {
 func (r *DataSourceRepository) FindActive(ctx context.Context) ([]*types.DataSource, error) {
 	var dataSources []*types.DataSource
 	if err := r.db.WithContext(ctx).
-		Where("status = ? OR (type = ? AND status = ?)", types.DataSourceStatusActive, types.ConnectorTypeWecomDrive, types.DataSourceStatusError).
+		Where("status = ? OR (type = ? AND status = ?)", types.DataSourceStatusActive, types.ConnectorTypeWecomDriveIM, types.DataSourceStatusError).
 		Where("deleted_at IS NULL").
 		Where("sync_schedule != ''").
 		Order("created_at DESC").
@@ -175,7 +175,7 @@ func (r *SyncLogRepository) Create(ctx context.Context, log *types.SyncLog) erro
 		if err := tx.Model(&types.DataSource{}).Select("type").Where("id = ?", log.DataSourceID).Scan(&ds).Error; err != nil {
 			return err
 		}
-		if ds.Type == types.ConnectorTypeWecomDrive {
+		if ds.Type == types.ConnectorTypeWecomDriveIM {
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", log.DataSourceID).First(&ds).Error; err != nil {
 				return err
 			}

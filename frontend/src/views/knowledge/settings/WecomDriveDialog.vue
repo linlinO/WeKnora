@@ -46,17 +46,17 @@ function settings() {
 }
 async function testConnection() {
   busy.value = true; error.value = ''
-  try { await validateCredentials('wecom_drive', settings()); MessagePlugin.success('机器人连接和目录访问验证通过') }
+  try { await validateCredentials('wecom_drive_im', settings()); MessagePlugin.success('机器人连接和目录访问验证通过') }
   catch (e: any) { error.value = e?.error || e?.message || '验证失败，请检查机器人授权' }
   finally { busy.value = false }
 }
 async function save() {
   busy.value = true; error.value = ''
   try {
-    const config = { type: 'wecom_drive', resource_ids: [], settings: settings() }
+    const config = { type: 'wecom_drive_im', resource_ids: [], settings: settings() }
     const [hour, minute] = dailyTime.value.split(':').map(Number)
     const data: Partial<DataSource> = {
-      name: name.value.trim(), knowledge_base_id: props.kbId, type: 'wecom_drive', config,
+      name: name.value.trim(), knowledge_base_id: props.kbId, type: 'wecom_drive_im', config,
       sync_schedule: `CRON_TZ=Asia/Shanghai 0 ${minute} ${hour} * * *`,
       sync_mode: 'incremental', status: enabled.value ? 'active' : 'paused',
       conflict_strategy: 'overwrite', sync_deletions: false,

@@ -10,7 +10,7 @@ import imaIcon from '@/assets/img/datasource-ima.png'
 import wecomIcon from '@/assets/img/im/wecom.svg'
 
 export const datasourceIconMap: Record<string, string> = {
-  wecom_drive: wecomIcon,
+  wecom_drive_im: wecomIcon,
   feishu: feishuIcon,
   lark: larkIcon,
   // Drive (云盘) connectors reuse the wiki icons - same product, same brand.

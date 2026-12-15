@@ -3,7 +3,7 @@ export interface EmployeeMemory {id:string;name:string;user_id:string;channel_id
 export interface MemoryAccess {granted:boolean;owner:boolean;members:Array<{user_id:string;name:string;role:string;granted:boolean}>}
 export interface ExtractionJob {session_id:string;pending:boolean;failure_count:number;failure_code:string;updated_at:string}
 export interface EmployeeMemoryItem {id:string;content:string;kind:string;status:string;origin:string;source_message_id:string;source_session_id:string;updated_at:string;last_used_at?:string;expires_at?:string}
-const base='/api/v1/admin/memory'
+const base='/api/v1/admin/employee-memory'
 export const memoryAccess=()=>get(`${base}/access`) as Promise<{data:MemoryAccess}>
 export const grantMemoryAccess=(user_id:string,enabled:boolean)=>put(`${base}/access`,{user_id,enabled})
 export const employeeMemories=(page:number,keyword:string)=>get(`${base}/subjects?${new URLSearchParams({page:String(page),keyword,page_size:'20'})}`) as Promise<{data:EmployeeMemory[];total:number}>

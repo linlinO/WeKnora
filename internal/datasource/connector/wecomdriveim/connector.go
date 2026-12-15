@@ -1,4 +1,4 @@
-package wecomdrive
+package wecomdriveim
 
 import (
 	"context"
@@ -22,7 +22,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/types"
 )
 
-const Type = "wecom_drive"
+const Type = "wecom_drive_im"
 const DefaultSchedule = "CRON_TZ=Asia/Shanghai 0 0 1 * * *"
 
 // ResolveChannel is tenant-scoped by the container. Credentials stay in the IM
@@ -274,7 +274,7 @@ func (c *Connector) FetchStream(ctx context.Context, cfg *types.DataSourceConfig
 			continue
 		}
 		seenDocs[external] = true
-		item := types.FetchedItem{ExternalID: external, Title: f.Name, FileName: dest, ContentType: "text/markdown", URL: f.URL, SourceResourceID: source, Metadata: map[string]string{"channel": "wecom_drive", "source_url": f.URL, "source_path": f.Path, "wecom_file_id": f.ID}}
+		item := types.FetchedItem{ExternalID: external, Title: f.Name, FileName: dest, ContentType: "text/markdown", URL: f.URL, SourceResourceID: source, Metadata: map[string]string{"channel": "wecom_drive_im", "source_url": f.URL, "source_path": f.Path, "wecom_file_id": f.ID}}
 		loc := time.FixedZone("Asia/Shanghai", 8*3600)
 		item.UpdatedAt, _ = time.ParseInLocation("2006-01-02 15:04:05", f.Updated, loc)
 		item.CreatedAt, _ = time.ParseInLocation("2006-01-02 15:04:05", f.Created, loc)

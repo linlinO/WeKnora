@@ -148,7 +148,7 @@ func (s *Scheduler) triggerSync(dataSourceID string, tenantID uint64) {
 	}
 
 	// Layer 1: prevent overlap with a still-running sync
-	if running, checkErr := s.syncLogRepo.HasRunningSync(ctx, dataSourceID); checkErr != nil || (running && ds.Type != types.ConnectorTypeWecomDrive) {
+	if running, checkErr := s.syncLogRepo.HasRunningSync(ctx, dataSourceID); checkErr != nil || (running && ds.Type != types.ConnectorTypeWecomDriveIM) {
 		logger.Infof(ctx, "[Scheduler] skipping sync for ds=%s (previous sync still running)", dataSourceID)
 		return
 	}
@@ -159,7 +159,7 @@ func (s *Scheduler) triggerSync(dataSourceID string, tenantID uint64) {
 		Status:       types.SyncLogStatusRunning,
 		StartedAt:    time.Now().UTC(),
 	}
-	if ds.Type == types.ConnectorTypeWecomDrive {
+	if ds.Type == types.ConnectorTypeWecomDriveIM {
 		syncLog.Result = types.JSON(`{"trigger":"schedule","stage":"queued"}`)
 	}
 	if err := s.syncLogRepo.Create(ctx, syncLog); err != nil {
@@ -182,7 +182,7 @@ func (s *Scheduler) triggerSync(dataSourceID string, tenantID uint64) {
 	taskID := fmt.Sprintf("dssync:%s:%s", dataSourceID, time.Now().UTC().Truncate(time.Minute).Format("200601021504"))
 
 	retries := 5
-	if ds.Type == types.ConnectorTypeWecomDrive {
+	if ds.Type == types.ConnectorTypeWecomDriveIM {
 		retries = 0
 	}
 	_, err = s.taskEnqueuer.Enqueue(task,
@@ -214,7 +214,7 @@ func (s *Scheduler) triggerSync(dataSourceID string, tenantID uint64) {
 }
 
 func scheduledSourceEnabled(ds *types.DataSource) bool {
-	return ds.Status == types.DataSourceStatusActive || (ds.Type == types.ConnectorTypeWecomDrive && ds.Status == types.DataSourceStatusError)
+	return ds.Status == types.DataSourceStatusActive || (ds.Type == types.ConnectorTypeWecomDriveIM && ds.Status == types.DataSourceStatusError)
 }
 
 func ValidateSchedule(schedule string) error {

@@ -11,7 +11,7 @@ import (
 func TestWecomSyncRejectsOverlapAndRecoversInterruptedRun(t *testing.T) {
 	db := setupDataSourceRepoTestDB(t)
 	ctx := context.Background()
-	ds := &types.DataSource{ID: "wecom", Type: types.ConnectorTypeWecomDrive, Status: types.DataSourceStatusError, SyncSchedule: "CRON_TZ=Asia/Shanghai 0 0 1 * * *"}
+	ds := &types.DataSource{ID: "wecom", Type: types.ConnectorTypeWecomDriveIM, Status: types.DataSourceStatusError, SyncSchedule: "CRON_TZ=Asia/Shanghai 0 0 1 * * *"}
 	require.NoError(t, NewDataSourceRepository(db).Create(ctx, ds))
 	repo := NewSyncLogRepository(db)
 	first := &types.SyncLog{ID: "manual", DataSourceID: ds.ID, Status: types.SyncLogStatusRunning, StartedAt: time.Now().UTC()}

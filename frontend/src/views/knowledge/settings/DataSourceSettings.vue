@@ -77,7 +77,7 @@ function openCreate() {
 
 function openEdit(ds: DataSource) {
   editingDs.value = ds
-  if (ds.type === 'wecom_drive') wecomVisible.value = true
+  if (ds.type === 'wecom_drive_im') wecomVisible.value = true
   else editorVisible.value = true
 }
 
@@ -104,7 +104,7 @@ async function handleSync(ds: DataSource) {
     await triggerSync(ds.id)
     MessagePlugin.success(t('datasource.syncTriggered'))
     await loadList(true)
-    if (ds.type === 'wecom_drive') openLogs(ds)
+    if (ds.type === 'wecom_drive_im') openLogs(ds)
   } catch (e: any) {
     MessagePlugin.error(e?.message || e?.error || t('datasource.syncFailed'))
   }
@@ -139,7 +139,7 @@ function syncModeLabel(mode: string) {
 }
 
 function connectorLabel(type: string) {
-  if (type === 'wecom_drive') return '企业微信微盘'
+  if (type === 'wecom_drive_im') return '企业微信微盘（IM自动同步）'
   return t(`datasource.connector.${type}`) || type
 }
 
@@ -167,7 +167,7 @@ function syncResultPills(ds: DataSource) {
   if (log.items_updated > 0) pills.push({ text: `更新 ${log.items_updated} 份`, cls: 'updated' })
   if (log.items_deleted > 0) pills.push({ text: `-${log.items_deleted}`, cls: 'deleted' })
   if (log.items_failed > 0) pills.push({ text: `${log.items_failed} ${t('datasource.logMetric.failed')}`, cls: 'failed' })
-  if (log.items_skipped > 0) pills.push({ text: ds.type === 'wecom_drive' ? `未变化 ${log.items_skipped} 份` : `${log.items_skipped} ${t('datasource.logMetric.skipped')}`, cls: 'skipped' })
+  if (log.items_skipped > 0) pills.push({ text: ds.type === 'wecom_drive_im' ? `未变化 ${log.items_skipped} 份` : `${log.items_skipped} ${t('datasource.logMetric.skipped')}`, cls: 'skipped' })
   return pills
 }
 
@@ -222,12 +222,12 @@ onBeforeUnmount(() => { disposed = true; stopPolling() })
 
       <div v-else-if="!loading" class="ds-grid">
         <component
-          :is="canManageDataSource && ds.type !== 'wecom_drive' ? 'button' : 'div'"
+          :is="canManageDataSource && ds.type !== 'wecom_drive_im' ? 'button' : 'div'"
           v-for="ds in dataSources"
           :key="ds.id"
-          :type="canManageDataSource && ds.type !== 'wecom_drive' ? 'button' : undefined"
-          :class="['ds-card', `ds-card--${ds.type}`, { 'ds-card--clickable': canManageDataSource && ds.type !== 'wecom_drive' }]"
-          @click="canManageDataSource && ds.type !== 'wecom_drive' ? openEdit(ds) : undefined"
+          :type="canManageDataSource && ds.type !== 'wecom_drive_im' ? 'button' : undefined"
+          :class="['ds-card', `ds-card--${ds.type}`, { 'ds-card--clickable': canManageDataSource && ds.type !== 'wecom_drive_im' }]"
+          @click="canManageDataSource && ds.type !== 'wecom_drive_im' ? openEdit(ds) : undefined"
         >
           <div class="ds-card__badge">
             <DataSourceTypeIcon :type="ds.type" variant="badge" />
@@ -331,7 +331,7 @@ onBeforeUnmount(() => { disposed = true; stopPolling() })
               <t-icon name="error-circle-filled" size="14px" />
               <span>{{ ds.error_message }}</span>
             </div>
-            <template v-if="ds.type === 'wecom_drive'">
+            <template v-if="ds.type === 'wecom_drive_im'">
               <div v-if="ds.latest_sync_log" class="wecom-recent">
                 <div class="wecom-recent__heading">
                   <strong>最近同步的文档</strong>
@@ -668,7 +668,7 @@ onBeforeUnmount(() => { disposed = true; stopPolling() })
   flex-shrink: 0;
 }
 
-.ds-card--wecom_drive {
+.ds-card--wecom_drive_im {
   grid-column: 1 / -1;
   .ds-card__action-btn { opacity: 1; }
   .ds-card__metric { color: var(--td-text-color-secondary); }

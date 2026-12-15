@@ -9,7 +9,7 @@ func RegisterMemoryAdminRoutes(r *gin.RouterGroup, h *handler.MemoryAdminHandler
 	if h == nil {
 		return
 	}
-	admin := g.apiKeyGroup(r.Group("/admin/memory", g.FeedbackAdmin()), apiKeyFullAccess())
+	admin := g.apiKeyGroup(r.Group("/admin/employee-memory", g.FeedbackAdmin()), apiKeyFullAccess())
 	admin.GET("/access", h.Access)
 	admin.PUT("/access", h.Grant)
 	admin.GET("/subjects", h.Subjects)

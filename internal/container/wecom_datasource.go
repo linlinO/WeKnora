@@ -6,7 +6,7 @@ import (
 	"errors"
 
 	"github.com/Tencent/WeKnora/internal/datasource"
-	"github.com/Tencent/WeKnora/internal/datasource/connector/wecomdrive"
+	"github.com/Tencent/WeKnora/internal/datasource/connector/wecomdriveim"
 	"github.com/Tencent/WeKnora/internal/im"
 	"github.com/Tencent/WeKnora/internal/types"
 	"gorm.io/gorm"
@@ -17,7 +17,7 @@ func initConnectedDataSourceRegistry(db *gorm.DB) (*datasource.ConnectorRegistry
 	if err != nil {
 		return nil, err
 	}
-	err = registry.Register(wecomdrive.NewConnector(func(ctx context.Context, id string) (string, string, error) {
+	err = registry.Register(wecomdriveim.NewConnector(func(ctx context.Context, id string) (string, string, error) {
 		tenantID, _ := ctx.Value(types.TenantIDContextKey).(uint64)
 		if tenantID == 0 {
 			return "", "", errors.New("企业微信连接缺少工作空间上下文")

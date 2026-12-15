@@ -20,11 +20,11 @@ func TestWecomDailyScheduleAndErrorRecovery(t *testing.T) {
 		t.Fatalf("next %v want %v", next, want)
 	}
 	for _, status := range []string{types.DataSourceStatusActive, types.DataSourceStatusError} {
-		if !scheduledSourceEnabled(&types.DataSource{Type: types.ConnectorTypeWecomDrive, Status: status}) {
+		if !scheduledSourceEnabled(&types.DataSource{Type: types.ConnectorTypeWecomDriveIM, Status: status}) {
 			t.Fatal("failed runs must retain next schedule")
 		}
 	}
-	if scheduledSourceEnabled(&types.DataSource{Type: types.ConnectorTypeWecomDrive, Status: types.DataSourceStatusPaused}) {
+	if scheduledSourceEnabled(&types.DataSource{Type: types.ConnectorTypeWecomDriveIM, Status: types.DataSourceStatusPaused}) {
 		t.Fatal("paused source scheduled")
 	}
 	if ValidateSchedule("invalid") == nil {

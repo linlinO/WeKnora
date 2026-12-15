@@ -178,6 +178,7 @@ func Logger() gin.HandlerFunc {
 		// Personal memory bodies are visible only through explicitly audited
 		// reads, never copied into the general HTTP access log.
 		privatePayload := browserTraffic || strings.HasPrefix(path, "/api/v1/admin/memory/") ||
+			strings.HasPrefix(path, "/api/v1/admin/employee-memory/") ||
 			strings.HasPrefix(path, "/api/v1/memory/") || path == "/api/v1/memory"
 		// 读取请求体（在Next之前读取，因为Next会消费body）
 		var requestBody string

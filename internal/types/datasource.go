@@ -38,7 +38,7 @@ const (
 	ConnectorTypeRSS         = "rss"
 	ConnectorTypeGitLab      = "gitlab"
 	ConnectorTypeIMA         = "ima"
-	ConnectorTypeWecomDrive  = "wecom_drive"
+	ConnectorTypeWecomDriveIM = "wecom_drive_im"
 
 	// Sync modes
 	SyncModeIncremental = "incremental"
@@ -249,7 +249,7 @@ func (d DataSourceConfig) HasCredentials() bool {
 // stored. RSS feed URLs are non-secret configuration (settings); only
 // auth_headers count as credentials for that connector.
 func (d DataSourceConfig) HasConfiguredCredentials(connectorType string) bool {
-	if connectorType == ConnectorTypeWecomDrive {
+	if connectorType == ConnectorTypeWecomDriveIM {
 		id, _ := d.Settings["im_channel_id"].(string)
 		return id != ""
 	}

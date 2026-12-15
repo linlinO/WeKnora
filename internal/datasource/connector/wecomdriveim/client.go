@@ -1,4 +1,4 @@
-package wecomdrive
+package wecomdriveim
 
 import (
 	"bytes"

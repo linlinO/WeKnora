@@ -8,7 +8,7 @@ import (
 )
 
 func TestMemoryBodiesAreNotBufferedForAccessLogs(t *testing.T) {
-	for _, path := range []string{"/api/v1/admin/memory/subjects/subject/content", "/api/v1/memory/items"} {
+	for _, path := range []string{"/api/v1/admin/memory/subjects/subject/content", "/api/v1/admin/employee-memory/subjects/subject/content", "/api/v1/memory/items"} {
 		r := gin.New()
 		r.Use(Logger())
 		r.POST(path, func(c *gin.Context) {
