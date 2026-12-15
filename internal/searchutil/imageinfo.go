@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Tencent/WeKnora/internal/sourceloc"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 )
@@ -58,13 +59,69 @@ func CollectImageInfoByChunkIDs(
 	tenantID uint64,
 	chunkIDs []string,
 ) map[string]string {
+	return collectImageInfoByChunkIDs(chunkIDs, func(parentIDs []string) ([]*types.Chunk, error) {
+		return chunkRepo.ListChunksByParentIDs(ctx, tenantID, parentIDs)
+	})
+}
+
+// CollectImageInfoByChunkIDsOnly is the shared-KB variant of
+// CollectImageInfoByChunkIDs: the chunk IDs can belong to an org-shared KB
+// owned by another workspace, so the child lookup must not filter by the
+// caller's tenant (#3342).
+func CollectImageInfoByChunkIDsOnly(
+	ctx context.Context,
+	chunkRepo interfaces.ChunkRepository,
+	chunkIDs []string,
+) map[string]string {
+	return collectImageInfoByChunkIDs(chunkIDs, func(parentIDs []string) ([]*types.Chunk, error) {
+		return chunkRepo.ListChunksByParentIDsOnly(ctx, parentIDs)
+	})
+}
+
+func collectImageInfoByChunkIDs(
+	chunkIDs []string,
+	listChildren func(parentIDs []string) ([]*types.Chunk, error),
+) map[string]string {
+	info, _ := collectChildEvidence(chunkIDs, listChildren)
+	return info
+}
+
+// collectChildEvidence reads the image children of chunkIDs once and returns
+// their merged image_info JSON and, per chunk, the recognized text of each
+// scanned PDF page (1-based page → quote) taken from children that carry a
+// page locator. OCR text wins over a caption for the same page.
+func collectChildEvidence(
+	chunkIDs []string,
+	listChildren func(parentIDs []string) ([]*types.Chunk, error),
+) (map[string]string, map[string]map[int]string) {
 	if len(chunkIDs) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	children, err := chunkRepo.ListChunksByParentIDs(ctx, tenantID, chunkIDs)
+	children, err := listChildren(chunkIDs)
 	if err != nil || len(children) == 0 {
-		return nil
+		return nil, nil
+	}
+
+	pageQuotes := make(map[string]map[int]string)
+	addPageQuote := func(targetID string, child *types.Chunk) {
+		quote := sourceloc.CleanQuote(child.Content)
+		if quote == "" {
+			return
+		}
+		for _, loc := range child.SourceLocators {
+			if loc.Type != types.SourceLocatorPDF || loc.Page <= 0 {
+				continue
+			}
+			pages, ok := pageQuotes[targetID]
+			if !ok {
+				pages = make(map[int]string)
+				pageQuotes[targetID] = pages
+			}
+			if _, taken := pages[loc.Page]; !taken || child.ChunkType == types.ChunkTypeImageOCR {
+				pages[loc.Page] = quote
+			}
+		}
 	}
 
 	type imageAgg struct {
@@ -118,6 +175,7 @@ func CollectImageInfoByChunkIDs(
 		switch child.ChunkType {
 		case types.ChunkTypeImageOCR, types.ChunkTypeImageCaption:
 			addInfo(child.ParentChunkID, child)
+			addPageQuote(child.ParentChunkID, child)
 		case types.ChunkTypeText:
 			textChildIDs = append(textChildIDs, child.ID)
 			textToParent[child.ID] = child.ParentChunkID
@@ -125,7 +183,7 @@ func CollectImageInfoByChunkIDs(
 	}
 
 	if len(textChildIDs) > 0 {
-		grandChildren, err := chunkRepo.ListChunksByParentIDs(ctx, tenantID, textChildIDs)
+		grandChildren, err := listChildren(textChildIDs)
 		if err == nil {
 			for _, gc := range grandChildren {
 				if !gc.IsEnabled {
@@ -136,6 +194,7 @@ func CollectImageInfoByChunkIDs(
 				}
 				if parentTextID, ok := textToParent[gc.ParentChunkID]; ok {
 					addInfo(parentTextID, gc)
+					addPageQuote(parentTextID, gc)
 				}
 			}
 		}
@@ -150,27 +209,59 @@ func CollectImageInfoByChunkIDs(
 		for _, info := range agg.byURL {
 			merged = append(merged, info)
 		}
+		// Map iteration order is random; sort so the merged JSON is
+		// byte-identical for the same set of images on every call.
+		sort.Slice(merged, func(i, j int) bool {
+			return imageInfoSortKey(merged[i]) < imageInfoSortKey(merged[j])
+		})
 		data, err := json.Marshal(merged)
 		if err != nil {
 			continue
 		}
 		out[id] = string(data)
 	}
-	return out
+	return out, pageQuotes
 }
 
 // EnrichSearchResultsImageInfo fills in ImageInfo for SearchResults that have
-// none by batch-querying child image chunks.
+// none by batch-querying child image chunks. The same children give scanned
+// PDF pages their recognized text as locator quotes, so a citation can be
+// matched to the page it came from.
 func EnrichSearchResultsImageInfo(
 	ctx context.Context,
 	chunkRepo interfaces.ChunkRepository,
 	tenantID uint64,
 	results []*types.SearchResult,
 ) {
+	enrichSearchResultsImageInfo(results, func(parentIDs []string) ([]*types.Chunk, error) {
+		return chunkRepo.ListChunksByParentIDs(ctx, tenantID, parentIDs)
+	})
+}
+
+// EnrichSearchResultsImageInfoOnly is the shared-KB variant of
+// EnrichSearchResultsImageInfo for results that may come from an org-shared
+// KB owned by another workspace. The result IDs must already be authorized
+// (they come from retrieval over KBs the caller may read).
+func EnrichSearchResultsImageInfoOnly(
+	ctx context.Context,
+	chunkRepo interfaces.ChunkRepository,
+	results []*types.SearchResult,
+) {
+	enrichSearchResultsImageInfo(results, func(parentIDs []string) ([]*types.Chunk, error) {
+		return chunkRepo.ListChunksByParentIDsOnly(ctx, parentIDs)
+	})
+}
+
+func enrichSearchResultsImageInfo(
+	results []*types.SearchResult,
+	listChildren func(parentIDs []string) ([]*types.Chunk, error),
+) {
 	var chunkIDs []string
 	seen := make(map[string]bool)
 	for _, r := range results {
-		if r.ImageInfo != "" {
+		// Results that already carry image info only need their children
+		// again when they are scanned pages waiting for recognized text.
+		if r.ImageInfo != "" && !scannedPagesOnly(r.SourceLocators) {
 			continue
 		}
 		if !seen[r.ID] {
@@ -182,19 +273,77 @@ func EnrichSearchResultsImageInfo(
 		return
 	}
 
-	infoMap := CollectImageInfoByChunkIDs(ctx, chunkRepo, tenantID, chunkIDs)
-	if len(infoMap) == 0 {
-		return
-	}
+	infoMap, pageQuotes := collectChildEvidence(chunkIDs, listChildren)
 
 	for _, r := range results {
-		if r.ImageInfo != "" {
-			continue
-		}
-		if merged, ok := infoMap[r.ID]; ok {
+		if merged, ok := infoMap[r.ID]; ok && r.ImageInfo == "" {
 			r.ImageInfo = merged
 		}
+		if pages, ok := pageQuotes[r.ID]; ok {
+			r.SourceLocators = withPageQuotes(r.SourceLocators, pages)
+		}
 	}
+}
+
+// needsPageQuotes reports whether a chunk has whole-page PDF locators without
+// usable text: the pages of a scanned PDF, whose chunk text is only the page
+// images.
+func needsPageQuotes(locators types.SourceLocators) bool {
+	for _, loc := range locators {
+		if loc.Type == types.SourceLocatorPDF && loc.Page > 0 && len(loc.BBox) == 0 && weakQuote(loc.Quote) {
+			return true
+		}
+	}
+	return false
+}
+
+// scannedPagesOnly reports whether every locator is a textless whole PDF
+// page, as for a scanned PDF. An embedded figure inside a text page also
+// yields a textless page locator, but its chunk has boxed text locators too.
+func scannedPagesOnly(locators types.SourceLocators) bool {
+	if len(locators) == 0 {
+		return false
+	}
+	for _, loc := range locators {
+		if loc.Type != types.SourceLocatorPDF || loc.Page <= 0 || len(loc.BBox) != 0 || !weakQuote(loc.Quote) {
+			return false
+		}
+	}
+	return true
+}
+
+func weakQuote(quote string) bool {
+	quote = strings.TrimSpace(quote)
+	return quote == "" || strings.HasPrefix(quote, "![")
+}
+
+// withPageQuotes returns a copy of locators whose textless page locators carry
+// the recognized text of their page.
+func withPageQuotes(locators types.SourceLocators, pages map[int]string) types.SourceLocators {
+	if !needsPageQuotes(locators) {
+		return locators
+	}
+	out := make(types.SourceLocators, len(locators))
+	copy(out, locators)
+	for i, loc := range out {
+		if loc.Type != types.SourceLocatorPDF || len(loc.BBox) != 0 || !weakQuote(loc.Quote) {
+			continue
+		}
+		if quote, ok := pages[loc.Page]; ok {
+			out[i].Quote = quote
+		}
+	}
+	return out
+}
+
+// imageInfoSortKey is the stable identity of an image entry: URL, falling
+// back to OriginalURL. Both merge sites sort by it before marshaling so the
+// output array order does not depend on Go map iteration order.
+func imageInfoSortKey(info types.ImageInfo) string {
+	if info.URL != "" {
+		return info.URL
+	}
+	return info.OriginalURL
 }
 
 // MergeImageInfoJSON combines per-chunk image_info JSON strings (from
@@ -224,6 +373,11 @@ func MergeImageInfoJSON(perChunk map[string]string) string {
 	if len(all) == 0 {
 		return ""
 	}
+	// perChunk is a map, so append order is random; sort so the merged JSON
+	// is byte-identical for the same set of images on every call.
+	sort.Slice(all, func(i, j int) bool {
+		return imageInfoSortKey(all[i]) < imageInfoSortKey(all[j])
+	})
 	data, err := json.Marshal(all)
 	if err != nil {
 		return ""
@@ -256,12 +410,44 @@ func ClearImageInfoTextMatchingBody(imageInfoJSON, recognized, chunkType string)
 				infos[i].Caption = ""
 				changed = true
 			}
+		case string(types.ChunkTypeImageVector):
+			// Its body is the caption, or the OCR text when there was none.
+			if infos[i].Caption == recognized {
+				infos[i].Caption = ""
+				changed = true
+			} else if infos[i].OCRText == recognized {
+				infos[i].OCRText = ""
+				changed = true
+			}
 		}
 	}
 	if !changed {
 		return imageInfoJSON
 	}
 	return marshalImageInfos(infos)
+}
+
+// contentReplacement is one splice located against the original content:
+// [start, end) is the matched Markdown image link, text is its replacement.
+type contentReplacement struct {
+	start, end int
+	text       string
+}
+
+// spliceReplacements applies replacements in one right-to-left pass, so
+// earlier offsets stay valid and an inserted block is never rescanned.
+// That matters here because a replacement quotes the matched text itself —
+// EnrichContentWithImageInfo embeds it in <image_original>, the caption
+// variants keep it verbatim — so strings.Replace on the evolving string
+// would hit the copy inside the first inserted block when the same image
+// link repeats, nesting the second block inside the first. This is the same
+// rule EnrichContentWithImageInfoForChat already follows.
+func spliceReplacements(content string, replacements []contentReplacement) string {
+	sort.Slice(replacements, func(i, j int) bool { return replacements[i].start > replacements[j].start })
+	for _, r := range replacements {
+		content = content[:r.start] + r.text + content[r.end:]
+	}
+	return content
 }
 
 // EnrichContentWithImageInfo embeds image info as XML tags into text content.
@@ -286,26 +472,28 @@ func EnrichContentWithImageInfo(content string, imageInfoJSON string) string {
 		}
 	}
 
-	matches := MarkdownImageRegex.FindAllStringSubmatch(content, -1)
+	locs := MarkdownImageRegex.FindAllStringSubmatchIndex(content, -1)
 	processedURLs := make(map[string]bool)
+	var replacements []contentReplacement
 
-	for _, match := range matches {
-		if len(match) < 3 {
+	for _, loc := range locs {
+		if len(loc) < 6 || loc[4] < 0 {
 			continue
 		}
-		imgURL := match[2]
+		imgURL := content[loc[4]:loc[5]]
 		processedURLs[imgURL] = true
 
 		imgInfo, found := imageInfoMap[imgURL]
 		var b strings.Builder
 		b.WriteString(fmt.Sprintf("<image url=\"%s\">\n", imgURL))
-		b.WriteString(fmt.Sprintf("<image_original>%s</image_original>\n", match[0]))
+		fmt.Fprintf(&b, "<image_original>%s</image_original>\n", content[loc[0]:loc[1]])
 		if found && imgInfo != nil {
 			b.WriteString(BuildImageInfoXML(imgInfo))
 		}
 		b.WriteString("</image>")
-		content = strings.Replace(content, match[0], b.String(), 1)
+		replacements = append(replacements, contentReplacement{start: loc[0], end: loc[1], text: b.String()})
 	}
+	content = spliceReplacements(content, replacements)
 
 	var extras []string
 	for _, imgInfo := range imageInfos {
@@ -502,22 +690,25 @@ func EnrichContentCaptionOnly(content string, imageInfoJSON string) string {
 		}
 	}
 
-	matches := MarkdownImageRegex.FindAllStringSubmatch(content, -1)
+	locs := MarkdownImageRegex.FindAllStringSubmatchIndex(content, -1)
 	processedURLs := make(map[string]bool)
+	var replacements []contentReplacement
 
-	for _, match := range matches {
-		if len(match) < 3 {
+	for _, loc := range locs {
+		if len(loc) < 6 || loc[4] < 0 {
 			continue
 		}
-		imgURL := match[2]
+		imgURL := content[loc[4]:loc[5]]
 		processedURLs[imgURL] = true
 
 		imgInfo, found := imageInfoMap[imgURL]
 		if found && imgInfo != nil && imgInfo.Caption != "" {
-			replacement := match[0] + "\n" + fmt.Sprintf("<image_caption>%s</image_caption>", imgInfo.Caption)
-			content = strings.Replace(content, match[0], replacement, 1)
+			replacement := content[loc[0]:loc[1]] + "\n" +
+				fmt.Sprintf("<image_caption>%s</image_caption>", imgInfo.Caption)
+			replacements = append(replacements, contentReplacement{start: loc[0], end: loc[1], text: replacement})
 		}
 	}
+	content = spliceReplacements(content, replacements)
 
 	var extras []string
 	for _, imgInfo := range imageInfos {
@@ -562,14 +753,15 @@ func EnrichContentCaptionAndOCR(content string, imageInfoJSON string) string {
 		}
 	}
 
-	matches := MarkdownImageRegex.FindAllStringSubmatch(content, -1)
+	locs := MarkdownImageRegex.FindAllStringSubmatchIndex(content, -1)
 	processedURLs := make(map[string]bool)
+	var replacements []contentReplacement
 
-	for _, match := range matches {
-		if len(match) < 3 {
+	for _, loc := range locs {
+		if len(loc) < 6 || loc[4] < 0 {
 			continue
 		}
-		imgURL := match[2]
+		imgURL := content[loc[4]:loc[5]]
 		processedURLs[imgURL] = true
 
 		imgInfo, found := imageInfoMap[imgURL]
@@ -580,8 +772,10 @@ func EnrichContentCaptionAndOCR(content string, imageInfoJSON string) string {
 		if appended == "" {
 			continue
 		}
-		content = strings.Replace(content, match[0], match[0]+"\n"+appended, 1)
+		replacement := content[loc[0]:loc[1]] + "\n" + appended
+		replacements = append(replacements, contentReplacement{start: loc[0], end: loc[1], text: replacement})
 	}
+	content = spliceReplacements(content, replacements)
 
 	var extras []string
 	for _, imgInfo := range imageInfos {

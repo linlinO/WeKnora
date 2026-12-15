@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -52,9 +53,19 @@ func NewKnowledgeRepository(db *gorm.DB) interfaces.KnowledgeRepository {
 	return &knowledgeRepository{db: db}
 }
 
+func normalizeKnowledgeTimes(knowledge *types.Knowledge) {
+	if knowledge == nil {
+		return
+	}
+	knowledge.CreatedAt = normalizeTimeUTC(knowledge.CreatedAt)
+	knowledge.UpdatedAt = normalizeTimeUTC(knowledge.UpdatedAt)
+	knowledge.ProcessedAt = normalizeTimePtrUTC(knowledge.ProcessedAt)
+}
+
 // CreateKnowledge creates knowledge
 func (r *knowledgeRepository) CreateKnowledge(ctx context.Context, knowledge *types.Knowledge) error {
 	knowledge.ErrorMessage = common.CleanInvalidUTF8(knowledge.ErrorMessage)
+	normalizeKnowledgeTimes(knowledge)
 	err := r.db.WithContext(ctx).Create(knowledge).Error
 	return err
 }
@@ -138,7 +149,10 @@ func applyKnowledgeListFilter(query *gorm.DB, filter types.KnowledgeListFilter) 
 		// / `search sessions` filters. Plain LIKE is case-sensitive in
 		// Postgres, which surprised callers searching with lowercase.
 		escaped := strings.ToLower(escapeLikeKeyword(filter.Keyword))
-		query = query.Where("(LOWER(file_name) LIKE ? OR LOWER(title) LIKE ?)", "%"+escaped+"%", "%"+escaped+"%")
+		query = query.Where(
+			"(LOWER(file_name) LIKE ? ESCAPE ? OR LOWER(title) LIKE ? ESCAPE ?)",
+			"%"+escaped+"%", likeEscapeChar, "%"+escaped+"%", likeEscapeChar,
+		)
 	}
 	// FileType and Source share the same special-case routing onto `type` for
 	// the "manual" / "url" values, so callers can pick either control.
@@ -172,10 +186,10 @@ func applyKnowledgeListFilter(query *gorm.DB, filter types.KnowledgeListFilter) 
 		query = query.Where("parse_status <> ?", types.ParseStatusDeleting)
 	}
 	if !filter.UpdatedFrom.IsZero() {
-		query = query.Where("updated_at >= ?", filter.UpdatedFrom)
+		query = query.Where("updated_at >= ?", filter.UpdatedFrom.UTC())
 	}
 	if !filter.UpdatedTo.IsZero() {
-		query = query.Where("updated_at <= ?", filter.UpdatedTo)
+		query = query.Where("updated_at <= ?", filter.UpdatedTo.UTC())
 	}
 	switch filter.FolderScope {
 	case types.FolderScopeExact:
@@ -193,6 +207,25 @@ func applyKnowledgeListFilter(query *gorm.DB, filter types.KnowledgeListFilter) 
 		}
 	}
 	return query
+}
+
+// knowledgeListOrderClause 只从固定白名单生成排序语句，避免将请求参数直接拼入 SQL。
+func knowledgeListOrderClause(filter types.KnowledgeListFilter) string {
+	// 零值保留仓储层和公开接口原有的创建时间倒序行为。
+	column := "created_at"
+	switch filter.SortBy {
+	case types.KnowledgeListSortByUpdatedAt:
+		column = "updated_at"
+	case types.KnowledgeListSortByFileName:
+		// 与前端展示名称保持一致：文件名为空时依次使用标题和来源。
+		column = "LOWER(COALESCE(NULLIF(file_name, ''), NULLIF(title, ''), source))"
+	}
+
+	direction := "DESC"
+	if filter.SortOrder == types.KnowledgeListSortAscending {
+		direction = "ASC"
+	}
+	return fmt.Sprintf("%s %s", column, direction)
 }
 
 // ListPagedKnowledgeByKnowledgeBaseID lists all knowledge in a knowledge base with pagination
@@ -218,7 +251,9 @@ func (r *knowledgeRepository) ListPagedKnowledgeByKnowledgeBaseID(
 	}
 
 	if err := scope(r.db.WithContext(ctx)).
-		Order("created_at DESC").
+		Order(knowledgeListOrderClause(filter)).
+		// 相同排序值使用主键兜底，保证 OFFSET 分页顺序稳定。
+		Order("id ASC").
 		Offset(page.Offset()).
 		Limit(page.Limit()).
 		Find(&knowledges).Error; err != nil {
@@ -266,7 +301,7 @@ func (r *knowledgeRepository) UpdateKnowledgeFolderPath(
 	result := r.db.WithContext(ctx).
 		Model(&types.Knowledge{}).
 		Where("tenant_id = ? AND knowledge_base_id = ? AND id IN (?)", tenantID, kbID, ids).
-		Updates(map[string]interface{}{"folder_path": folderPath, "updated_at": time.Now()})
+		Updates(map[string]interface{}{"folder_path": folderPath, "updated_at": time.Now().UTC()})
 	if result.Error != nil {
 		return 0, result.Error
 	}
@@ -314,7 +349,7 @@ func (r *knowledgeRepository) RenameKnowledgeFolderPath(
 		for target, targetIDs := range byTarget {
 			result := tx.Model(&types.Knowledge{}).
 				Where("tenant_id = ? AND knowledge_base_id = ? AND id IN (?)", tenantID, kbID, targetIDs).
-				Updates(map[string]interface{}{"folder_path": target, "updated_at": time.Now()})
+				Updates(map[string]interface{}{"folder_path": target, "updated_at": time.Now().UTC()})
 			if result.Error != nil {
 				return result.Error
 			}
@@ -331,6 +366,7 @@ func (r *knowledgeRepository) RenameKnowledgeFolderPath(
 // UpdateKnowledge updates knowledge
 func (r *knowledgeRepository) UpdateKnowledge(ctx context.Context, knowledge *types.Knowledge) error {
 	knowledge.ErrorMessage = common.CleanInvalidUTF8(knowledge.ErrorMessage)
+	normalizeKnowledgeTimes(knowledge)
 	omit := omitFieldsOnUpdate
 	// Legacy/unit-test schemas created before custom_metadata should continue
 	// to support unrelated updates when the caller did not provide the field.
@@ -349,6 +385,7 @@ func (r *knowledgeRepository) UpdateKnowledgeBatch(ctx context.Context, knowledg
 	for _, knowledge := range knowledgeList {
 		if knowledge != nil {
 			knowledge.ErrorMessage = common.CleanInvalidUTF8(knowledge.ErrorMessage)
+			normalizeKnowledgeTimes(knowledge)
 		}
 	}
 	return r.db.Debug().WithContext(ctx).Omit(omitFieldsOnUpdate...).Save(knowledgeList).Error
@@ -369,9 +406,23 @@ func (r *knowledgeRepository) GetKnowledgeBatch(
 	ctx context.Context, tenantID uint64, ids []string,
 ) ([]*types.Knowledge, error) {
 	var knowledge []*types.Knowledge
-	if err := r.db.WithContext(ctx).Debug().
+	if err := r.db.WithContext(ctx).
 		Where("tenant_id = ? AND id IN ?", tenantID, ids).
 		Find(&knowledge).Error; err != nil {
+		return nil, err
+	}
+	return knowledge, nil
+}
+
+// GetKnowledgeBatchByIDOnly gets knowledge in batch without a tenant filter.
+func (r *knowledgeRepository) GetKnowledgeBatchByIDOnly(
+	ctx context.Context, ids []string,
+) ([]*types.Knowledge, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var knowledge []*types.Knowledge
+	if err := r.db.WithContext(ctx).Where("id IN ?", ids).Find(&knowledge).Error; err != nil {
 		return nil, err
 	}
 	return knowledge, nil
@@ -394,6 +445,10 @@ func (r *knowledgeRepository) CheckKnowledgeExists(
 	query := r.db.WithContext(ctx).Model(&types.Knowledge{}).
 		Where("tenant_id = ? AND knowledge_base_id = ? AND parse_status NOT IN ?",
 			tenantID, kbID, []string{"failed", "deleting"})
+
+	if params.ExcludeKnowledgeID != "" {
+		query = query.Where("id <> ?", params.ExcludeKnowledgeID)
+	}
 
 	switch params.Type {
 	case "file":
@@ -563,6 +618,7 @@ func (r *knowledgeRepository) UpdateKnowledgeColumn(
 			value = common.CleanInvalidUTF8(string(v))
 		}
 	}
+	value = normalizeAnyTimeUTC(value)
 	err := r.db.WithContext(ctx).Model(&types.Knowledge{}).Where("id = ?", id).Update(column, value).Error
 	return err
 }
@@ -587,6 +643,9 @@ func (r *knowledgeRepository) UpdateKnowledgeColumns(
 			values["error_message"] = common.CleanInvalidUTF8(string(v))
 		}
 	}
+	for k, v := range values {
+		values[k] = normalizeAnyTimeUTC(v)
+	}
 	return r.db.WithContext(ctx).Model(&types.Knowledge{}).Where("id = ?", id).Updates(values).Error
 }
 
@@ -600,6 +659,9 @@ func (r *knowledgeRepository) UpdateActiveDeletingKnowledgeColumns(
 ) (bool, error) {
 	if tenantID == 0 || kbID == "" || len(values) == 0 {
 		return false, nil
+	}
+	for k, v := range values {
+		values[k] = normalizeAnyTimeUTC(v)
 	}
 	result := r.db.WithContext(ctx).
 		Model(&types.Knowledge{}).
@@ -623,6 +685,9 @@ func (r *knowledgeRepository) UpdateActiveDeletingKnowledgeColumns(
 // finishes successfully must not keep displaying a failure from a
 // previous attempt.
 //
+// A positive attempt fences the release against newer parse attempts; zero
+// preserves legacy tasks that predate attempt tracking.
+//
 // Returns (newCount, promoted, error). promoted is true iff this caller
 // was the one whose UPDATE flipped 'finalizing'→'completed'.
 //
@@ -631,22 +696,75 @@ func (r *knowledgeRepository) UpdateActiveDeletingKnowledgeColumns(
 // across PostgreSQL and SQLite. The promote UPDATE's WHERE clause
 // (parse_status='finalizing' AND pending_subtasks_count=0) makes it
 // safe to run from any number of concurrent callers — at most one wins.
+// Both run in one transaction: a promote that failed after its decrement
+// committed left the counter at zero with nobody left to promote the row.
 func (r *knowledgeRepository) FinalizeSubtask(
-	ctx context.Context, id string,
+	ctx context.Context, id string, attempt int,
 ) (int, bool, error) {
-	now := time.Now()
+	var promoted bool
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Take the same write lock as SetFinalizing before reading the latest
+		// attempt. A separate tracker check would race a newer counter seed.
+		// The no-op UPDATE also acquires SQLite's writer lock before any read.
+		if attempt > 0 {
+			if err := tx.Model(&types.Knowledge{}).Where("id = ?", id).
+				UpdateColumn("pending_subtasks_count", gorm.Expr("pending_subtasks_count")).Error; err != nil {
+				return err
+			}
+			var latest int
+			if err := tx.Model(&types.KnowledgeProcessingSpan{}).Where("knowledge_id = ?", id).
+				Select("COALESCE(MAX(attempt), 0)").Scan(&latest).Error; err != nil {
+				return err
+			}
+			if latest > attempt {
+				return nil
+			}
+		}
+		if attempt <= 0 {
+			valid, err := lockDeliveryAttempt(tx, id, attempt)
+			if err != nil || !valid {
+				return err
+			}
+		}
+		var err error
+		promoted, err = finalizeSubtask(tx, id)
+		return err
+	})
+	if err != nil {
+		return 0, false, err
+	}
+
+	// 3) Best-effort re-read of the new count for diagnostics/return value
+	//    only. This read may be replica-stale and is intentionally NOT used
+	//    to decide whether to promote (see finalizeSubtask). A read failure here does
+	//    not affect correctness, so we don't propagate it as an error.
+	var snap struct {
+		PendingSubtasksCount int `gorm:"column:pending_subtasks_count"`
+	}
+	if err := r.db.WithContext(ctx).Model(&types.Knowledge{}).
+		Select("pending_subtasks_count").
+		Where("id = ?", id).Take(&snap).Error; err != nil {
+		return 0, promoted, nil
+	}
+	return snap.PendingSubtasksCount, promoted, nil
+}
+
+// finalizeSubtask releases one finalizing slot on db, which may be a
+// transaction: decrement, then promote when the counter reaches zero.
+func finalizeSubtask(db *gorm.DB, id string) (bool, error) {
+	now := time.Now().UTC()
 	// 1) Atomic decrement, clamped at zero. The `pending_subtasks_count > 0`
 	//    guard is purely a safety net for accounting bugs — under normal
 	//    operation each subtask handler decrements at most once per task,
 	//    so the counter cannot go negative.
-	res := r.db.WithContext(ctx).Model(&types.Knowledge{}).
+	res := db.Model(&types.Knowledge{}).
 		Where("id = ? AND pending_subtasks_count > 0", id).
 		Updates(map[string]interface{}{
 			"pending_subtasks_count": gorm.Expr("pending_subtasks_count - 1"),
 			"updated_at":             now,
 		})
 	if res.Error != nil {
-		return 0, false, res.Error
+		return false, res.Error
 	}
 
 	// 2) Guarded promote. EVERY caller unconditionally attempts this after
@@ -661,7 +779,7 @@ func (r *knowledgeRepository) FinalizeSubtask(
 	//    the single authoritative, atomic check on the live row: only the
 	//    caller whose decrement actually brought the counter to zero matches,
 	//    and cancel/delete cannot be clobbered by a late promote.
-	promoteRes := r.db.WithContext(ctx).Model(&types.Knowledge{}).
+	promoteRes := db.Model(&types.Knowledge{}).
 		Where("id = ? AND parse_status = ? AND pending_subtasks_count = 0",
 			id, types.ParseStatusFinalizing).
 		Updates(map[string]interface{}{
@@ -671,23 +789,10 @@ func (r *knowledgeRepository) FinalizeSubtask(
 			"updated_at":    now,
 		})
 	if promoteRes.Error != nil {
-		return 0, false, promoteRes.Error
+		return false, promoteRes.Error
 	}
 	promoted := promoteRes.RowsAffected > 0
-
-	// 3) Best-effort re-read of the new count for diagnostics/return value
-	//    only. This read may be replica-stale and is intentionally NOT used
-	//    to decide whether to promote (see above). A read failure here does
-	//    not affect correctness, so we don't propagate it as an error.
-	var snap struct {
-		PendingSubtasksCount int `gorm:"column:pending_subtasks_count"`
-	}
-	if err := r.db.WithContext(ctx).Model(&types.Knowledge{}).
-		Select("pending_subtasks_count").
-		Where("id = ?", id).Take(&snap).Error; err != nil {
-		return 0, promoted, nil
-	}
-	return snap.PendingSubtasksCount, promoted, nil
+	return promoted, nil
 }
 
 // SetFinalizing atomically transitions a row from 'processing' to
@@ -700,42 +805,47 @@ func (r *knowledgeRepository) FinalizeSubtask(
 // and post-process starting will NOT get hijacked into finalizing.
 // Returns whether the transition happened.
 func (r *knowledgeRepository) SetFinalizing(
-	ctx context.Context, id string, expectedSubtasks int,
+	ctx context.Context, id string, expectedSubtasks, attempt int,
 ) (bool, error) {
 	if expectedSubtasks < 0 {
 		expectedSubtasks = 0
 	}
-	now := time.Now()
-	res := r.db.WithContext(ctx).Model(&types.Knowledge{}).
-		Where("id = ? AND parse_status = ?", id, types.ParseStatusProcessing).
-		Updates(map[string]interface{}{
-			"parse_status":           types.ParseStatusFinalizing,
-			"pending_subtasks_count": expectedSubtasks,
-			"error_message":          "",
-			"updated_at":             now,
-		})
-	if res.Error != nil {
-		return false, res.Error
-	}
-	return res.RowsAffected > 0, nil
+	now := time.Now().UTC()
+	return commitPostProcess(r.db.WithContext(ctx), id, attempt, func(tx *gorm.DB) (bool, error) {
+		res := tx.Model(&types.Knowledge{}).
+			Where("id = ? AND parse_status = ?", id, types.ParseStatusProcessing).
+			Updates(map[string]interface{}{
+				"parse_status":           types.ParseStatusFinalizing,
+				"pending_subtasks_count": expectedSubtasks,
+				"error_message":          "",
+				"updated_at":             now,
+			})
+		return res.RowsAffected > 0, res.Error
+	})
 }
 
 // CompleteProcessingWithoutSubtasks is the zero-enrichment counterpart of
 // SetFinalizing. Keep the state check and completion fields in one write so a
 // concurrent cancel/delete or duplicate delivery cannot be overwritten.
-func (r *knowledgeRepository) CompleteProcessingWithoutSubtasks(ctx context.Context, id string) (bool, error) {
-	now := time.Now()
-	res := r.db.WithContext(ctx).Model(&types.Knowledge{}).
-		Where("id = ? AND parse_status = ?", id, types.ParseStatusProcessing).
-		Updates(map[string]interface{}{
-			"parse_status":           types.ParseStatusCompleted,
-			"summary_status":         types.SummaryStatusNone,
-			"pending_subtasks_count": 0,
-			"error_message":          "",
-			"processed_at":           now,
-			"updated_at":             now,
-		})
-	return res.RowsAffected > 0, res.Error
+func (r *knowledgeRepository) CompleteProcessingWithoutSubtasks(
+	ctx context.Context,
+	id string,
+	attempt int,
+) (bool, error) {
+	now := time.Now().UTC()
+	return commitPostProcess(r.db.WithContext(ctx), id, attempt, func(tx *gorm.DB) (bool, error) {
+		res := tx.Model(&types.Knowledge{}).
+			Where("id = ? AND parse_status = ?", id, types.ParseStatusProcessing).
+			Updates(map[string]interface{}{
+				"parse_status":           types.ParseStatusCompleted,
+				"summary_status":         types.SummaryStatusNone,
+				"pending_subtasks_count": 0,
+				"error_message":          "",
+				"processed_at":           now,
+				"updated_at":             now,
+			})
+		return res.RowsAffected > 0, res.Error
+	})
 }
 
 // CountKnowledgeByKnowledgeBaseID counts the number of knowledge items in a knowledge base
@@ -751,6 +861,18 @@ func (r *knowledgeRepository) CountKnowledgeByKnowledgeBaseID(
 	err := r.db.WithContext(ctx).Model(&types.Knowledge{}).
 		Where("tenant_id = ? AND knowledge_base_id = ? AND parse_status <> ?",
 			tenantID, kbID, types.ParseStatusDeleting).
+		Count(&count).Error
+	return count, err
+}
+
+// CountAllKnowledgeByKnowledgeBaseID counts every non-soft-deleted row,
+// including deleting entries whose external index cleanup may have failed.
+func (r *knowledgeRepository) CountAllKnowledgeByKnowledgeBaseID(
+	ctx context.Context, tenantID uint64, kbID string,
+) (int64, error) {
+	var count int64
+	err := r.db.WithContext(ctx).Model(&types.Knowledge{}).
+		Where("tenant_id = ? AND knowledge_base_id = ?", tenantID, kbID).
 		Count(&count).Error
 	return count, err
 }
@@ -905,7 +1027,10 @@ func (r *knowledgeRepository) SearchKnowledge(
 	// If keyword is provided, filter by file_name or title (case-insensitive).
 	if keyword != "" {
 		escaped := strings.ToLower(escapeLikeKeyword(keyword))
-		query = query.Where("(LOWER(knowledges.file_name) LIKE ? OR LOWER(knowledges.title) LIKE ?)", "%"+escaped+"%", "%"+escaped+"%")
+		query = query.Where(
+			"(LOWER(knowledges.file_name) LIKE ? ESCAPE ? OR LOWER(knowledges.title) LIKE ? ESCAPE ?)",
+			"%"+escaped+"%", likeEscapeChar, "%"+escaped+"%", likeEscapeChar,
+		)
 	}
 
 	// If fileTypes is provided, filter by file extension or type
@@ -932,9 +1057,11 @@ func (r *knowledgeRepository) SearchKnowledge(
 			case "xls":
 				aliases = []string{"%.xlsx"}
 			case "docx":
-				aliases = []string{"%.doc"}
+				aliases = []string{"%.doc", "%.wps"}
 			case "doc":
-				aliases = []string{"%.docx"}
+				aliases = []string{"%.docx", "%.wps"}
+			case "wps":
+				aliases = []string{"%.docx", "%.doc"}
 			case "jpg":
 				aliases = []string{"%.jpeg", "%.png"}
 			case "jpeg":
@@ -1024,7 +1151,10 @@ func (r *knowledgeRepository) SearchKnowledgeInScopes(
 
 	if keyword != "" {
 		escaped := strings.ToLower(escapeLikeKeyword(keyword))
-		query = query.Where("(LOWER(knowledges.file_name) LIKE ? OR LOWER(knowledges.title) LIKE ?)", "%"+escaped+"%", "%"+escaped+"%")
+		query = query.Where(
+			"(LOWER(knowledges.file_name) LIKE ? ESCAPE ? OR LOWER(knowledges.title) LIKE ? ESCAPE ?)",
+			"%"+escaped+"%", likeEscapeChar, "%"+escaped+"%", likeEscapeChar,
+		)
 	}
 
 	if len(fileTypes) > 0 {
@@ -1049,9 +1179,11 @@ func (r *knowledgeRepository) SearchKnowledgeInScopes(
 			case "xls":
 				aliases = []string{"%.xlsx"}
 			case "docx":
-				aliases = []string{"%.doc"}
+				aliases = []string{"%.doc", "%.wps"}
 			case "doc":
-				aliases = []string{"%.docx"}
+				aliases = []string{"%.docx", "%.wps"}
+			case "wps":
+				aliases = []string{"%.docx", "%.doc"}
 			case "jpg":
 				aliases = []string{"%.jpeg", "%.png"}
 			case "jpeg":

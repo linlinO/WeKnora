@@ -12,11 +12,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -44,19 +46,20 @@ func (s Scope) valid() bool { return s.Tenant != 0 && s.User != "" }
 
 // Status describes the connection and current conversation task.
 type Status struct {
-	Action          string `json:"action,omitempty"`
-	ActionElapsedMS int64  `json:"action_elapsed_ms"`
-	PageURL         string `json:"page_url,omitempty"`
-	LastError       string `json:"last_error,omitempty"`
-	Stopping        bool   `json:"stopping"`
-	HelpPrompt      string `json:"help_prompt,omitempty"`
-	Idle            bool   `json:"idle"` // Between turns; does not imply debugger release.
-	NeedsHelp       bool   `json:"needs_help"`
-	Enabled         bool   `json:"enabled"`
-	Selected        bool   `json:"selected"`
-	Connected       bool   `json:"connected"`
-	Paused          bool   `json:"paused"`
-	SessionID       string `json:"task_id,omitempty"`
+	Action           string `json:"action,omitempty"`
+	ActionElapsedMS  int64  `json:"action_elapsed_ms"`
+	PageURL          string `json:"page_url,omitempty"`
+	LastError        string `json:"last_error,omitempty"`
+	Stopping         bool   `json:"stopping"`
+	HelpPrompt       string `json:"help_prompt,omitempty"`
+	Idle             bool   `json:"idle"` // Between turns; does not imply debugger release.
+	NeedsHelp        bool   `json:"needs_help"`
+	Enabled          bool   `json:"enabled"`
+	Selected         bool   `json:"selected"`
+	Connected        bool   `json:"connected"`
+	ExtensionVersion string `json:"extension_version,omitempty"`
+	Paused           bool   `json:"paused"`
+	SessionID        string `json:"task_id,omitempty"`
 }
 type task struct {
 	action                        string
@@ -72,6 +75,7 @@ type task struct {
 	idle                          bool
 	id                            string
 	selected, paused              bool
+	strictControl                 bool
 	starting                      bool
 	stopping                      bool
 	forgotten                     bool
@@ -80,18 +84,19 @@ type task struct {
 	nextCall                      uint64
 }
 type device struct {
-	writeMu    sync.Mutex
-	uiCalls    map[string]chan uiReply
-	mu         sync.Mutex
-	runtime    *daemon
-	browserID  string
-	upstream   *websocket.Conn
-	conn       *websocket.Conn
-	ready      bool
-	generation uint64
-	tasks      map[string]*task
-	expires    time.Time
-	recordID   string
+	writeMu          sync.Mutex
+	uiCalls          map[string]chan uiReply
+	mu               sync.Mutex
+	runtime          *daemon
+	browserID        string
+	extensionVersion string
+	upstream         *websocket.Conn
+	conn             *websocket.Conn
+	ready            bool
+	generation       uint64
+	tasks            map[string]*task
+	expires          time.Time
+	recordID         string
 	// connecting counts extension handshakes holding this device against
 	// eviction; attaching excludes a second handshake while dialing unlocked.
 	connecting int
@@ -162,6 +167,9 @@ func (m *Manager) Status(s Scope, session string) Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	result.Connected = d.conn != nil && d.ready && time.Now().Before(d.expires)
+	if result.Connected {
+		result.ExtensionVersion = d.extensionVersion
+	}
 	if t := d.tasks[session]; t != nil {
 		result.Selected = t.selected
 		result.Paused = t.paused
@@ -316,6 +324,7 @@ func disconnectDeviceLocked(d *device) {
 	d.conn, d.upstream = nil, nil
 	d.ready = false
 	d.browserID = ""
+	d.extensionVersion = ""
 	d.generation++
 	for _, t := range d.tasks {
 		t.id = ""
@@ -442,6 +451,7 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	d.upstream = up
 	d.ready = false
 	// The lease identity is assigned by the authenticated gateway, never the extension.
+	d.extensionVersion = ""
 	d.browserID = leaseKey
 	browserID := d.browserID
 	d.generation++
@@ -463,8 +473,9 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	up.SetReadLimit(maxFrame)
 	// Complete and verify the first handshake before publishing readiness.
 	// This keeps identity assignment out of the generic frame forwarding path.
-	reply, err := relayHandshake(conn, up, browserID)
+	reply, extensionVersion, err := relayHandshake(conn, up, browserID)
 	if err != nil {
+		reportHandshakeRejection(conn, err)
 		return
 	}
 	d.mu.Lock()
@@ -473,6 +484,7 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.ready = true
+	d.extensionVersion = extensionVersion
 	d.mu.Unlock()
 	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if conn.WriteMessage(websocket.TextMessage, reply) != nil {
@@ -548,7 +560,42 @@ func (m *Manager) attach(
 	return up, conn, nil
 }
 
-func relayHandshake(conn, up *websocket.Conn, browserID string) ([]byte, error) {
+// handshakeReject carries the daemon's structured handshake error frame.
+// Incompatible protocol peers (for example a 2.0 extension against a 1.x
+// daemon) receive this frame right before the daemon kicks the socket.
+type handshakeReject struct {
+	frame json.RawMessage
+}
+
+func (e *handshakeReject) Error() string {
+	var decoded struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(e.frame, &decoded) == nil && decoded.Error.Code != "" {
+		return "BrowserSkill handshake rejected: " + decoded.Error.Code + ": " + decoded.Error.Message
+	}
+	return "BrowserSkill handshake rejected"
+}
+
+// reportHandshakeRejection logs the daemon's handshake rejection reason and
+// relays the structured error frame to the extension, which classifies error
+// replies to its own handshake request. Without it the reason exists only in
+// the daemon's discarded stdout while the extension sees a bare close and
+// the UI reports a plain offline state.
+func reportHandshakeRejection(conn *websocket.Conn, err error) {
+	var rejected *handshakeReject
+	if !errors.As(err, &rejected) {
+		return
+	}
+	log.Printf("WARN: %v", err)
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.WriteMessage(websocket.TextMessage, rejected.frame)
+}
+
+func relayHandshake(conn, up *websocket.Conn, browserID string) ([]byte, string, error) {
 	deadline := time.Now().Add(5 * time.Second)
 	_ = conn.SetReadDeadline(deadline)
 	_ = up.SetReadDeadline(deadline)
@@ -559,27 +606,27 @@ func relayHandshake(conn, up *websocket.Conn, browserID string) ([]byte, error) 
 	}()
 	typ, data, err := conn.ReadMessage()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var frame map[string]json.RawMessage
 	if typ != websocket.TextMessage || json.Unmarshal(data, &frame) != nil {
-		return nil, errors.New("invalid browser handshake")
+		return nil, "", errors.New("invalid browser handshake")
 	}
 	var method, id string
 	var params map[string]json.RawMessage
 	if json.Unmarshal(frame["method"], &method) != nil || method != "system.handshake" ||
 		json.Unmarshal(frame["id"], &id) != nil || id == "" ||
 		json.Unmarshal(frame["params"], &params) != nil || params == nil {
-		return nil, errors.New("expected browser handshake")
+		return nil, "", errors.New("expected browser handshake")
 	}
 	params["instance_id"], _ = json.Marshal(browserID)
 	frame["params"], _ = json.Marshal(params)
 	if err := up.WriteJSON(frame); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	typ, reply, err := up.ReadMessage()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var response struct {
 		ID     string `json:"id"`
@@ -589,11 +636,21 @@ func relayHandshake(conn, up *websocket.Conn, browserID string) ([]byte, error) 
 		Error json.RawMessage `json:"error"`
 	}
 	if typ != websocket.TextMessage || json.Unmarshal(reply, &response) != nil ||
-		response.ID != id || response.Result.Protocol == "" ||
-		(len(response.Error) != 0 && string(response.Error) != "null") {
-		return nil, errors.New("BrowserSkill handshake failed")
+		response.ID != id {
+		return nil, "", errors.New("BrowserSkill handshake failed")
 	}
-	return reply, nil
+	if len(response.Error) != 0 && string(response.Error) != "null" {
+		return nil, "", &handshakeReject{frame: reply}
+	}
+	if response.Result.Protocol == "" {
+		return nil, "", errors.New("BrowserSkill handshake failed")
+	}
+	// This is the extension's version, not browser.version or protocol_version.
+	var version string
+	if json.Unmarshal(params["version"], &version) != nil || len(version) > 64 {
+		version = ""
+	}
+	return reply, strings.TrimSpace(version), nil
 }
 
 func validExtensionOrigin(origin string) bool {
@@ -615,19 +672,24 @@ func validExtensionOrigin(origin string) bool {
 
 // observe consumes window interrupts at the gateway, which owns explicit pause
 // and resume. Forwarding them as well leaves a second, one-shot daemon marker
-// that passive resume snapshots cannot clear and rejects the next user-approved
+// that passive resume reads cannot clear and rejects the next user-approved
 // action. pauseTask cancels active RPCs through the normal daemon cancel path.
 func (m *Manager) observe(d *device, data []byte) bool {
 	var e struct {
 		Event   string `json:"event"`
 		Payload struct {
 			Session string `json:"session_id"`
+			Reason  string `json:"reason"`
+			TabID   uint64 `json:"tab_id"`
 		} `json:"payload"`
 	}
 	if json.Unmarshal(data, &e) != nil {
 		return false
 	}
-	if e.Event != "session.user_interrupt" && e.Event != "session.window_closed" {
+	if e.Event != "session.user_interrupt" && e.Event != "session.window_closed" && e.Event != "session.ended" {
+		return false
+	}
+	if e.Event == "session.ended" && (e.Payload.Reason != "user_moved_tab" || e.Payload.TabID == 0) {
 		return false
 	}
 	d.mu.Lock()
@@ -638,7 +700,7 @@ func (m *Manager) observe(d *device, data []byte) bool {
 				continue
 			}
 			pauseTask(t)
-			if e.Event == "session.window_closed" {
+			if e.Event == "session.window_closed" || e.Event == "session.ended" {
 				t.id = ""
 			}
 		}
@@ -680,9 +742,7 @@ func rpc(ctx context.Context, d *device, method string, params any) (json.RawMes
 	line, err := bufio.NewReader(io.LimitReader(conn, maxFrame)).ReadBytes('\n')
 	if err != nil {
 		if method != "cancel" {
-			cancelCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer cancel()
-			_, _ = rpc(cancelCtx, d, "cancel", map[string]any{"rpc_id": id})
+			cancelRPC(d, id)
 		}
 		return nil, errors.New("browser command interrupted or timed out; do not replay actions automatically")
 	}
@@ -704,13 +764,72 @@ func rpc(ctx context.Context, d *device, method string, params any) (json.RawMes
 		return nil, errors.New("invalid BrowserSkill response ID")
 	}
 	if reply.Error != nil {
+		// A dialog response suspends the original operation in 2.0. Cancel
+		// that RPC before releasing its handle, leaving the decision to the user.
+		if reply.Error.Code == "dialog_pending" && method != "cancel" {
+			cancelRPC(d, id)
+		}
 		reply.Error.BoundDetails()
 		return nil, reply.Error
 	}
 	return reply.Result, nil
 }
 
+func cancelRPC(d *device, id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = rpc(ctx, d, "cancel", map[string]any{"rpc_id": id})
+}
+
+// checkLastTabClose prevents Chrome from removing the Agent Window as a side
+// effect of closing its final tab. Creating a placeholder here would revoke the
+// caller's shared-control receipt, so the caller must create it explicitly and
+// synchronize the original target before choosing the close action.
+func checkLastTabClose(ctx context.Context, d *device, session string, tabID any) error {
+	target, ok := numericID(tabID)
+	if !ok {
+		return nil // The extension reports the invalid parameter itself.
+	}
+	list, err := rpc(ctx, d, "tool.tab_list", map[string]any{"session_id": session, "scope": "agent"})
+	if err != nil {
+		return err
+	}
+	var listed struct {
+		Tabs []struct {
+			ID float64 `json:"tab_id"`
+		} `json:"tabs"`
+	}
+	if json.Unmarshal(list, &listed) != nil {
+		return errors.New("invalid BrowserSkill tab list")
+	}
+	if len(listed.Tabs) == 1 && listed.Tabs[0].ID == target {
+		return &RPCError{
+			Code: "permission_denied",
+			Message: "Before closing the last tab, create an about:blank task tab, then cooperate sync " +
+				"with the original tab_id and inspect its state before closing it",
+			Data: json.RawMessage(`{"reason":"last_tab_requires_placeholder","effect_state":"none"}`),
+		}
+	}
+	return nil
+}
+
+func numericID(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	}
+	return 0, false
+}
+
 var methods = map[string]bool{
+	"cooperate":           true,
 	"snapshot":            true,
 	"observe":             true,
 	"navigate":            true,
@@ -742,6 +861,57 @@ var methods = map[string]bool{
 	"window_resize":       true,
 	"emulate":             true,
 	"request_help":        true,
+}
+
+// 2.0 expands CLI aliases from its session cache. The gateway returns the
+// extension's original IDs, so these aliases are never caller evidence here.
+var cliReceiptAlias = regexp.MustCompile(`^[co][1-9][0-9]*$`)
+
+func missingControlReceipt(method string, params map[string]any) bool {
+	contextID, _ := params["context_id"].(string)
+	observationID, _ := params["observation_id"].(string)
+	contextID = strings.TrimSpace(contextID)
+	if cliReceiptAlias.MatchString(contextID) || cliReceiptAlias.MatchString(strings.TrimSpace(observationID)) {
+		return true
+	}
+	if contextID != "" {
+		return false
+	}
+	// The daemon can inject a target context, but never an observation.
+	// A bare navigation, close or viewport operation needs both on a live
+	// page. Only the extension knows if this tab is blank or needs recovery.
+	switch method {
+	case "navigate", "navigate_back", "navigate_forward", "reload", "tab_close", "window_resize", "emulate":
+		return params["observation_id"] != nil || params["expect"] != nil || params["depends_on"] != nil
+	case "observe":
+		return params["probe_hover"] == true
+	case "click", "fill", "press", "hover", "wheel", "scroll_to", "select", "evaluate", "focus", "blur":
+		return true
+	}
+	return false
+}
+
+// Sync may automatically release an idle hold in 2.0. Read the same tab's
+// status first so a browser-side Hold still requires explicit hand-back.
+func controlHeld(ctx context.Context, d *device, id string, tabID any) (bool, error) {
+	params := map[string]any{"session_id": id, "action": "status"}
+	if tabID != nil {
+		params["tab_id"] = tabID
+	}
+	raw, err := rpc(ctx, d, "tool.cooperate", params)
+	if err != nil {
+		return false, err
+	}
+	var control struct {
+		Stopped bool `json:"stopped"`
+		State   struct {
+			Mode string `json:"mode"`
+		} `json:"state"`
+	}
+	if err := json.Unmarshal(raw, &control); err != nil {
+		return false, err
+	}
+	return control.Stopped || control.State.Mode == "held", nil
 }
 
 // Call serializes authorized automation commands within a conversation task.
@@ -808,6 +978,25 @@ func (m *Manager) Call(
 			return nil, errors.New("local browser was interrupted; ask the user to resume")
 		}
 	}
+	if missingControlReceipt(method, params) {
+		d.mu.Unlock()
+		return nil, &RPCError{
+			Code:    "permission_denied",
+			Message: "Inspect the cooperate sync result and pass its context_id and any required observation_id",
+			Data:    json.RawMessage(`{"reason":"cooperation_sync_required","effect_state":"none"}`),
+		}
+	}
+	// A script with expect can bypass the upstream observation check in
+	// target mode. Strict mode already consumes its context on every action.
+	if method == "evaluate" && !t.strictControl {
+		if observation, _ := params["observation_id"].(string); strings.TrimSpace(observation) == "" {
+			d.mu.Unlock()
+			return nil, &RPCError{
+				Code: "permission_denied", Message: "Pass the original observation_id from cooperate sync for scripts",
+				Data: json.RawMessage(`{"reason":"observation_required","effect_state":"none"}`),
+			}
+		}
+	}
 	t.idle = false
 	t.action, t.actionStarted, t.actionFinished, t.lastError = method, time.Now(), time.Time{}, ""
 	if method == "navigate" {
@@ -850,6 +1039,12 @@ func (m *Manager) Call(
 	// Reading page content does not require every image, ad and subframe to load.
 	// Callers can explicitly request load/networkidle for a page that needs it.
 	switch method {
+	case "cooperate":
+		if clean["action"] == "sync" {
+			if _, supplied := clean["control_policy"]; !supplied {
+				clean["control_policy"] = "auto"
+			}
+		}
 	case "navigate", "navigate_back", "navigate_forward", "reload":
 		if _, supplied := clean["wait_until"]; !supplied {
 			clean["wait_until"] = "domcontentloaded"
@@ -861,7 +1056,10 @@ func (m *Manager) Call(
 		// the user's explicit Continue action, including for legacy callers.
 		delete(clean, "completion_criteria")
 	}
-	clean["session_id"] = id
+	// wait_ms is a daemon-local timer. Its only accepted field is duration_ms.
+	if method != "wait_ms" {
+		clean["session_id"] = id
+	}
 	if helping {
 		// Keep all transports inside the same bounded human-wait budget.
 		if method == "tab_borrow" {
@@ -873,7 +1071,25 @@ func (m *Manager) Call(
 			clean["timeout_ms"] = humanTimeoutMS(clean["timeout_ms"])
 		}
 	}
-	result, err := rpc(callCtx, d, "tool."+method, clean)
+	var result json.RawMessage
+	var err error
+	syncing := method == "cooperate" && clean["action"] == "sync"
+	if syncing {
+		var held bool
+		held, err = controlHeld(callCtx, d, id, clean["tab_id"])
+		if err == nil && held {
+			err = &RPCError{
+				Code: "permission_denied", Message: "Return control in the BrowserSkill browser overlay before syncing",
+				Data: json.RawMessage(`{"reason":"control_held","effect_state":"none"}`),
+			}
+		}
+	}
+	if method == "tab_close" {
+		err = checkLastTabClose(callCtx, d, id, clean["tab_id"])
+	}
+	if err == nil {
+		result, err = rpc(callCtx, d, "tool."+method, clean)
+	}
 	if method == "request_help" && err == nil {
 		var help struct {
 			Outcome string `json:"outcome"`
@@ -905,8 +1121,12 @@ func (m *Manager) Call(
 		Error    string          `json:"error_text"`
 		OK       *bool           `json:"ok"`
 		Failure  json.RawMessage `json:"error"`
+		Policy   string          `json:"control_policy"`
 	}
 	if json.Unmarshal(result, &page) == nil {
+		if syncing && err == nil && t.id == id {
+			t.strictControl = page.Policy == "strict"
+		}
 		if page.FinalURL != "" {
 			t.pageURL = statusPageURL(page.FinalURL)
 		} else if page.URL != "" {
@@ -941,7 +1161,8 @@ func interruptedCommand(err error) bool {
 	}
 	var rpcErr *RPCError
 	if errors.As(err, &rpcErr) &&
-		(rpcErr.Code == "timeout" || rpcErr.Code == "cancelled" || rpcErr.Code == "user_aborted") {
+		(rpcErr.Code == "timeout" || rpcErr.Code == "cancelled" || rpcErr.Code == "user_aborted" ||
+			rpcErr.Code == "dialog_pending") {
 		return true
 	}
 	return strings.Contains(err.Error(), "user_aborted") ||
@@ -1056,8 +1277,9 @@ func (m *Manager) Control(ctx context.Context, s Scope, session, action string) 
 	method := "session.start"
 	params := map[string]any{"focused": false, "browser_instance_id": browserID}
 	if id != "" {
-		// Refresh the observation before releasing a paused task to the agent.
-		method = "tool.snapshot"
+		// A passive observe also restores the official control toolbar, which
+		// a browser-side stop hides. It does not release the user's hold.
+		method = "tool.observe"
 		params = map[string]any{"session_id": id}
 	}
 	// Persist before creating a window: a crash can never forget an active task.
@@ -1070,9 +1292,9 @@ func (m *Manager) Control(ctx context.Context, s Scope, session, action string) 
 	}
 	result, err := rpc(lifecycleCtx, d, method, params)
 	// A cancel acknowledgement can precede the extension's terminal response.
-	// Only the passive resume snapshot may be retried while that response drains.
+	// Only the passive resume read may be retried while that response drains.
 	drainUntil := time.Now().Add(2 * time.Second)
-	for method == "tool.snapshot" && err != nil &&
+	for method == "tool.observe" && err != nil &&
 		strings.Contains(err.Error(), "unfinished command") && time.Now().Before(drainUntil) {
 		select {
 		case <-lifecycleCtx.Done():
@@ -1082,6 +1304,29 @@ func (m *Manager) Control(ctx context.Context, s Scope, session, action string) 
 		}
 		if lifecycleCtx.Err() != nil {
 			break
+		}
+	}
+	if id != "" && action == "resume" {
+		var held bool
+		if err == nil {
+			held, err = controlHeld(lifecycleCtx, d, id, nil)
+		}
+		if held {
+			err = &RPCError{
+				Code: "task_paused",
+				Message: "Resume control in the BrowserSkill browser overlay first, " +
+					"then click Continue operation in the conversation preview",
+			}
+		}
+		// Chrome error pages cannot supply frames even for status. The user
+		// explicitly resumed. The extension still checks recovery operations.
+		var rpcErr *RPCError
+		var failure struct {
+			Reason string `json:"reason"`
+		}
+		if errors.As(err, &rpcErr) && rpcErr.Code == "permission_denied" &&
+			json.Unmarshal(rpcErr.Data, &failure) == nil && failure.Reason == "page_load_failed" {
+			err = nil
 		}
 	}
 	d.mu.Lock()
@@ -1106,6 +1351,7 @@ func (m *Manager) Control(ctx context.Context, s Scope, session, action string) 
 			return errors.New("invalid task response")
 		}
 		t.id = reply.ID
+		t.strictControl = false
 	}
 	if t.epoch == epoch {
 		t.paused = false
@@ -1146,7 +1392,7 @@ func (m *Manager) Preview(ctx context.Context, s Scope, session string) (json.Ra
 	id := t.id
 	d.mu.Unlock()
 	defer func() { d.mu.Lock(); t.previewBusy = false; d.mu.Unlock() }()
-	frame, err := m.callUI(ctx, s, session, "gateway.task_preview")
+	frame, err := m.callUI(ctx, s, session, "ui.task_preview")
 	if err != nil {
 		return nil, err
 	}
@@ -1237,6 +1483,7 @@ func (m *Manager) forgetLocal(s Scope, sessions []string) {
 			// A session.start already in flight can still create a window. Wait
 			// for its ID and cancellation cleanup before asking upstream to stop.
 			var id string
+			var generation uint64
 			for {
 				d.mu.Lock()
 				if d.tasks[session] != original {
@@ -1244,7 +1491,7 @@ func (m *Manager) forgetLocal(s Scope, sessions []string) {
 					return
 				}
 				busy := original.starting || len(original.calls) > 0
-				id = original.id
+				id, generation = original.id, d.generation
 				d.mu.Unlock()
 				if !busy {
 					break
@@ -1256,12 +1503,12 @@ func (m *Manager) forgetLocal(s Scope, sessions []string) {
 				}
 			}
 			if id != "" {
-				if _, err := rpc(ctx, d, "session.stop", map[string]any{"session_id": id, "all": false}); err != nil {
+				if err := stopBrowserSession(ctx, d, session, original, id, generation); err != nil {
 					return
 				}
 			}
 			d.mu.Lock()
-			if t := d.tasks[session]; t == original && t.id == id {
+			if t := d.tasks[session]; t == original && (t.id == id || t.id == "") {
 				if err := m.store.clearTask(ctx, s, session); err == nil {
 					delete(d.tasks, session)
 				}

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { MessagePlugin } from 'tdesign-vue-next'
 import { useI18n } from 'vue-i18n'
+import { useConnectorLabel } from '@/composables/useConnectorLabel'
 import {
   listDataSources,
   deleteDataSource,
@@ -17,6 +18,7 @@ import WecomDriveDialog from './WecomDriveDialog.vue'
 import DataSourceSyncLogs from './DataSourceSyncLogs.vue'
 import DataSourceTypeIcon from './DataSourceTypeIcon.vue'
 import { useAuthStore } from '@/stores/auth'
+import { useAssistantDataChange } from '@/utils/assistantDataChange'
 
 const props = defineProps<{ kbId: string }>()
 const emit = defineEmits<{ (e: 'count', value: number): void }>()
@@ -59,6 +61,10 @@ async function loadList(silent = false) {
   try {
     const res = await listDataSources(props.kbId)
     dataSources.value = res?.data || res || []
+    if (editingDs.value) {
+      const updated = dataSources.value.find(d => d.id === editingDs.value?.id)
+      if (updated) editingDs.value = updated
+    }
     emit('count', dataSources.value.length)
 
     const hasRunningSync = dataSources.value.some(ds => ds.latest_sync_log?.status === 'running')
@@ -122,11 +128,13 @@ async function handlePause(ds: DataSource) {
 
 async function handleResume(ds: DataSource) {
   try {
-    await resumeDataSource(ds.id)
+    await resumeDataSource(ds.id, ds.type)
     MessagePlugin.success(t('datasource.resumed'))
     loadList()
   } catch (e: any) {
-    MessagePlugin.error(e?.message || e?.error || t('datasource.resumeFailed'))
+    MessagePlugin.error(ds.type === 'wecom_drive' && e?.$httpStatus === 429
+      ? t('datasource.wecomDrive.rateLimited')
+      : e?.message || e?.error || t('datasource.resumeFailed'))
   }
 }
 
@@ -134,15 +142,21 @@ function statusLabel(status: string) {
   return t(`datasource.status.${status}`)
 }
 
+// Shared with DataSourceTypeIcon: the icon's alt text and this subtitle have to
+// name a connector the same way. The helper moved to a composable because the
+// inline `t(key) || type` it replaced never fell back — vue-i18n echoes the key
+// back for a missing message — so a connector with no translation (the registry
+// ships several) rendered as "datasource.connector.github".
+const { connectorLabel: baseConnectorLabel } = useConnectorLabel()
+
 function syncModeLabel(mode: string) {
   return t(`datasource.syncMode.${mode}`)
 }
 
 function connectorLabel(type: string) {
   if (type === 'wecom_drive_im') return '企业微信微盘（IM自动同步）'
-  return t(`datasource.connector.${type}`) || type
+  return baseConnectorLabel(type)
 }
-
 function scheduleLabel(cron: string) {
   const daily = cron.match(/^CRON_TZ=Asia\/Shanghai 0 (\d+) (\d+) \* \* \*$/)
   if (daily) return `每天 ${daily[2].padStart(2, '0')}:${daily[1].padStart(2, '0')}（北京时间）`
@@ -201,6 +215,10 @@ function onEditorSaved() {
 }
 
 onMounted(loadList)
+watch(logsVisible, (open, wasOpen) => {
+  if (!open && wasOpen) void loadList(true)
+})
+useAssistantDataChange(() => { void loadList(true) }, { areas: ['data_source'] })
 onBeforeUnmount(() => { disposed = true; stopPolling() })
 </script>
 
@@ -375,6 +393,7 @@ onBeforeUnmount(() => { disposed = true; stopPolling() })
       v-model:visible="editorVisible"
       :kb-id="kbId"
       :data-source="editingDs"
+      @refresh="loadList(true)"
       @saved="onEditorSaved"
     />
 

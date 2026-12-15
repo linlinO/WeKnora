@@ -10,6 +10,8 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -178,6 +180,7 @@ func (m *Manager) Account(ctx context.Context, s Scope) (AccountStatus, error) {
 			return result, e
 		}
 		result.Connected = status.Connected
+		result.ExtensionVersion = status.ExtensionVersion
 	}
 	return result, nil
 }
@@ -201,6 +204,7 @@ func (m *Manager) GetStatus(ctx context.Context, s Scope, session string) (Statu
 			time.Now().After(record.LeaseUntil) ||
 			record.Owner != m.nodeID {
 			status.Connected = false
+			status.ExtensionVersion = ""
 			status.SessionID = ""
 			status.Paused = status.Selected
 		}
@@ -221,16 +225,24 @@ func (m *Manager) GetStatus(ctx context.Context, s Scope, session string) (Statu
 	return status, nil
 }
 
+// Generated archive names are versioned. An in-place upgrade can leave both
+// the previous ZIP and its configured path behind when replacing the daemon.
+const bundledExtensionVersion = "0.6.0"
+
+var bundledArchiveName = regexp.MustCompile(`^browser-skill-weknora-[0-9]+[.][0-9]+[.][0-9]+[.]zip$`)
+
 func extensionPath() string {
 	p := os.Getenv("BROWSERSKILL_EXTENSION_PATH")
 	if p == "" {
 		return ""
 	}
-	info, err := os.Stat(p)
-	if err != nil || !info.Mode().IsRegular() {
-		return ""
+	if bundledArchiveName.MatchString(filepath.Base(p)) {
+		p = filepath.Join(filepath.Dir(p), "browser-skill-weknora-"+bundledExtensionVersion+".zip")
 	}
-	return p
+	if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+		return p
+	}
+	return ""
 }
 
 // DownloadExtension serves the configured extension archive to an authenticated user.
@@ -242,5 +254,6 @@ func (m *Manager) DownloadExtension(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", `attachment; filename="browser-skill-weknora.zip"`)
+	w.Header().Set("Cache-Control", "no-store")
 	http.ServeFile(w, r, p)
 }

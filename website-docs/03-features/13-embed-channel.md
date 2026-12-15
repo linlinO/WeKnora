@@ -47,6 +47,8 @@ publish token 只保存在业务后端，页面通过 `data-token-endpoint` 指�
 
 业务后端实现该 endpoint：服务端持有 `em_` token，调用 `POST /api/v1/embed/{channel_id}/exchange` 换取 `ems_` 短效 token 并返回 `{ "token": "ems_...", "expiresIn": 1800 }`。挂件会在约 80% TTL 时（不早于 30 秒）自动刷新 token（见 `weknora-widget.js` 中的 `scheduleRefresh`）。**publish token 永不到达浏览器。**
 
+换取接口必须先验证业务侧 Session/JWT 的有效性和访客访问权；仅判断 Cookie 或 Authorization 头是否存在不构成身份验证。服务端调用 exchange 时须手动发送与渠道白名单一致的业务宿主 `Origin`，例如 `Origin: https://shop.example.com`；不要把 WeKnora 的管理 Token 暴露给访客。
+
 其余可选属性：`data-base-url`（默认从 script src 推导）、`data-width` / `data-height`（面板尺寸，默认 400×600）、`data-sandbox`（iframe sandbox 策略；跨域嵌入时自动加 `allow-scripts allow-forms allow-popups allow-modals allow-same-origin`）。
 
 ### 方式三：编程式 API
@@ -83,8 +85,16 @@ publish token 只保存在业务后端，页面通过 `data-token-endpoint` 指�
 
 宿主页（loader）与 iframe 内嵌入页之间通过 `postMessage` 通信，双方都做严格的 Origin 校验（loader 只向推导出的 `embedOrigin` 发消息，绝不使用 `*`；嵌入页对首个可信消息做 origin 固定 —— 见 `frontend/src/composables/useEmbedBridge.ts`）：
 
-- 宿主 → iframe（`source: "weknora-host"`）：`provide_token`（下发 token）、`set_context`、`set_locale`、`open_with_query`；
+- 宿主 → iframe（`source: "weknora-host"`）：`provide_token`（下发 token）、`reset_identity`（注销/切换账号时立即清空当前访客视图与上下文）、`set_context`、`set_locale`、`open_with_query`；
 - iframe → 宿主（`source: "weknora-embed"`）：`ready`、`bootstrap_request`（请求 token）、`message_sent`、`message_received`。
+
+## 本浏览器的对话历史
+
+访客可点击嵌入页顶部的「对话历史」返回旧对话。最近 30 个已有消息的会话保存在当前浏览器，按渠道、绑定智能体及匿名访客隔离；新建对话不会覆盖这些记录，空白会话不会占用历史列表。标题产生后会更新列表。此列表不提供跨设备同步。
+
+浏览器只保存会话 ID、签名、标题和更新时间，不保存完整消息或 API token。选中历史时，前端先通过现有消息接口校验签名，再切换对话。已删除、被拒绝或明确失效的记录会移除；网络超时和服务端临时错误保留记录以便重试。渠道重新绑定智能体后，不会显示原智能体的历史。刷新恢复当前会话时遇到临时错误，也会保留原会话并提供「重试」，不会直接新建替代会话。
+
+「清除本地历史」需要确认，会先创建新会话再移除当前范围内的本地记录，不会删除服务端消息；创建失败时保留原聊天及记录。清除会同步到同源的其他标签页；已打开的旧聊天仍可继续使用，但不会再自动加入历史，新建对话后恢复正常记录。共享设备上的访客可用此入口清除浏览器中保留的对话句柄。浏览器禁用或限制 localStorage 时，聊天和当前页面内的历史仍可使用，但刷新后可能无法恢复。
 
 ## 鉴权与匿名会话
 
@@ -109,7 +119,17 @@ publish token 只保存在业务后端，页面通过 `data-token-endpoint` 指�
 
 A 网站嵌入 B 的 WeKnora 时，白名单填 A。标准 Nginx 使用 `/api/v1/embed-frame-policy` 获取渠道策略（无需 token，仅返回 CSP，不返回渠道配置），并在 `/embed/:channelId` 的 HTML 响应中设置 `frame-ancestors`；Lite 使用同一策略。该页面不缓存，策略获取失败时不返回嵌入 HTML。
 
-升级时，过去仅填 B 的渠道需改填实际宿主 A，并同时更新前后端。自定义反向代理需保留 CSP、原始 Host（含端口）、协议及 `Sec-Fetch-Site`；详见 [embed-subdomain.md](https://github.com/Tencent/WeKnora/blob/main/docs/embed-subdomain.md)。白名单限制浏览器嵌入，不能代替访客认证或阻止持有 token 的非浏览器客户端；此类访问控制使用安全模式和限流。
+升级时，过去仅填 B 的渠道需改填实际宿主 A，并同时更新前后端。自定义反向代理需保留 CSP、原始 Host（含端口）、协议及 `Sec-Fetch-Site`。白名单限制浏览器嵌入，不能代替访客认证或阻止持有 token 的非浏览器客户端；此类访问控制使用安全模式和限流。
+
+#### 独立子域（可选） {#embed-subdomain}
+
+默认 embed 页面和管理端共用域名即可。需要独立入口或 Cookie 隔离时，可以把 embed 页面放在 `https://embed.example.com`，管理端留在 `https://app.example.com`，业务宿主为 `https://shop.example.com`。
+
+管理端通过 `frontend/public/config.js` 的 `window.__RUNTIME_CONFIG__.EMBED_BASE_URL` 指定 embed 源站，或使用构建期 `VITE_EMBED_BASE_URL`；留空则跟随当前页面 origin。修改后确认生成的 Widget/iframe 代码指向新地址。
+
+独立 Nginx server 只提供 `/embed/*`、`/weknora-widget.js`、`/assets/*` 和必要的后端代理，不挂管理端 `index.html`。保留标准 `frontend/nginx.conf` 中 `/embed/` 的 `auth_request`、内部 `/_embed-frame-policy` 和 CSP 响应头：获取策略失败时必须拒绝返回页面，网关/CDN 不应缓存或丢弃该策略。
+
+白名单仍填写实际业务宿主 `https://shop.example.com`，安全模式 exchange 声明相同 Origin；不需要为正常同源聊天请求额外加入 embed 源站。Widget 在宿主与 embed 不同源时自动添加 iframe sandbox。验证时从实际宿主打开页面，检查 iframe、API、CSP 和生成代码，不能只在管理端预览。
 
 ### Token 交换（安全模式核心）
 
@@ -120,6 +140,28 @@ A 网站嵌入 B 的 WeKnora 时，白名单填 A。标准 Nginx 使用 `/api/v1
 ```
 
 实现见 `internal/application/service/embed_session.go` 的 `IssueSessionToken`：随机 32 字节 base64 加 `ems_` 前缀，写入 Redis，TTL 30 分钟。
+
+#### 多用户 / 多租户宿主系统的访客隔离（Host-Bound Visitor）
+
+若宿主系统有独立登录态，并希望在同一浏览器切换账号时**严格隔离对话历史与 MCP OAuth 凭据**、且同一账号重新登录或换设备后**自动恢复自己的历史会话**，业务后端可在调用 `/exchange` 时传入当前已认证用户的确定性短标识（不超过 128 字符，无控制字符），支持 JSON 请求体 `{"visitor_id": "<user_id>"}` 或请求头 `X-Embed-Visitor: <user_id>`（两者同时提供且不一致时返回 400）：
+
+```json
+POST /api/v1/embed/:channel_id/exchange
+Authorization: Embed em_xxx
+Origin: https://your-site.example.com
+Content-Type: application/json
+
+{ "visitor_id": "tenant_a:user_123" }
+```
+
+> **安全前置要求**：启用绑定访客隔离的渠道**必须仅使用安全模式**（`publish_token` 仅保存在业务后端，切勿在同一渠道的页面 HTML 中直接暴露 `data-token="em_..."`）。如果同一宿主系统服务多个业务租户，建议在业务后端将 `visitor_id` 构造为渠道内全局唯一标识（如 `<host_tenant_id>:<host_user_id>`），并在未登录时直接返回 401，不要回退为空字符串。
+
+绑定访客后的行为：
+
+- **强身份绑定与独立命名空间**：`ems_` 在 Redis 中绑定 `(channel_id, visitor_id)`；服务端以 `EmbedUserPrincipal(tenantID, channelID, visitorID)`（`embed_user:<tenant>:<channel>:<visitor>`）作为会话属主与 MCP OAuth Principal，与匿名浏览器头 `embed_visitor:*` 完全隔离，并忽略浏览器侧任意伪造的 `X-Embed-Visitor` 请求头；
+- **严格隔离**：会话签名（v3 绑定访客签名）与数据库属主双校验，不同 `visitor_id` 之间、以及匿名令牌与绑定访客之间均不可互相读写或删除会话，也不会串用 `mcp_oauth_tokens`；
+- **历史恢复**：`GET /api/v1/embed/:channel_id/config` 会回传当前绑定令牌的 `visitor_id`，前端通过 `GET /api/v1/embed/:channel_id/sessions`（仅接受绑定访客的 `ems_` 令牌）拉取该访客在此渠道的历史会话与签名句柄，不再依赖浏览器 `localStorage`；
+- **SPA 注销 / 切换账号**：单页应用在注销或切换账号后调用 `await WeKnora.refreshToken()`（或重新 `WeKnora.init(...)`），挂件会先向 iframe 发送 `reset_identity` 立即清空上一用户的聊天视图与 `hostContext`，再拉取新 token 并等待新用户会话就绪。
 
 ### 匿名会话建立
 
@@ -191,7 +233,7 @@ type EmbedChannel struct {
 | `name` | string | — | 渠道显示名称 |
 | `enabled` | bool | `true` | 渠道开关，关闭后所有公开接口拒绝访问 |
 | `agent_id` | string | `builtin-quick-answer` | 绑定的 Agent，决定知识库范围与对话能力 |
-| `allowed_origins` | string[] | — | **必填至少一项，填写嵌入宿主 A，不是 WeKnora 地址 B**。支持三种形式：完整 `http(s)://` Origin、子域名通配 `*.example.com`、全通配 `*`（仅开发模式允许，生产环境拒绝） |
+| `allowed_origins` | string[] | — | **必填至少一项，填写嵌入宿主 A，不是 WeKnora 地址 B**。支持三种形式：完整 `http(s)://` Origin（不含路径、查询参数）、子域名通配 `*.example.com`（只匹配子域，不含 `example.com` 本身；未写端口时匹配任意端口）、全通配 `*`（`GIN_MODE=release` 时拒绝保存，仅供开发） |
 | `welcome_message` | string | 空 | 打开挂件时的欢迎语 |
 | `rate_limit_per_minute` | int | `30` | 单 IP 每分钟请求上限 |
 | `rate_limit_per_day` | int | `10000` | 渠道级每日请求总量上限 |
@@ -206,9 +248,11 @@ type EmbedChannel struct {
 | `webhook_url` | string | 空 | 事件回调地址，**必须为 HTTPS 且通过 SSRF 校验**（禁止内网/链路本地地址） |
 | `webhook_secret` | string | 空 | webhook 签名密钥（API 响应中永不回显） |
 
+渠道和绑定 Agent 均开启图片上传后，访客可在聊天输入框中粘贴截图，确认预览后发送，也可移除预览中的图片。粘贴与文件选择共用限制：JPEG、PNG、GIF、WebP，每张不超过 10 MB，每次最多 5 张。纯文本粘贴保持原有行为；剪贴板同时包含图片和文本时，按主聊天的方式仅添加图片。
+
 ### 管理 API（需登录鉴权）
 
-由 `RegisterEmbedChannelRoutes`（`internal/router/router.go`）注册，支持 API Key 的 `ManageChannels` 能力：
+由 `RegisterEmbedChannelRoutes`（`internal/router/routes_agent.go`）注册，支持 API Key 的 `ManageChannels` 能力：
 
 | 方法 | 路径 | 权限 | 说明 |
 | --- | --- | --- | --- |
@@ -308,7 +352,8 @@ sequenceDiagram
 | 匿名会话/Token | `internal/application/service/embed_session.go` |
 | Webhook 分发 | `internal/application/service/embed_webhook.go` |
 | 鉴权中间件 | `internal/middleware/embed_auth.go` |
-| 路由注册 | `internal/router/router.go`（`RegisterEmbedPublicRoutes` / `RegisterEmbedChannelRoutes`） |
+| 路由注册 | `internal/router/routes_agent.go`（`RegisterEmbedPublicRoutes` / `RegisterEmbedChannelRoutes` / 嵌入页 CSP 策略） |
+| 宿主来源规则 | `internal/embedpolicy/origin.go` |
 | 挂件加载器（SDK） | `frontend/public/weknora-widget.js` |
 | 嵌入页 SPA 入口 | `frontend/src/embed-main.ts`、`frontend/src/composables/useEmbedBridge.ts`、`useEmbedChatSession.ts` |
 | 数据库迁移 | `migrations/versioned/000060_embed_channels.up.sql` |

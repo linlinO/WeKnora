@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -16,7 +15,8 @@ func TestSummarizeIMChannel_OmitsCredentials(t *testing.T) {
 		AgentID:     "agent-1",
 		Platform:    "feishu",
 		Name:        "support",
-		Credentials: types.JSON(`{"app_secret":"top-secret"}`),
+		Locale:      "ko-KR",
+		Credentials: Credentials(`{"app_secret":"top-secret"}`),
 	}
 
 	summary := SummarizeIMChannel(ch)
@@ -24,11 +24,12 @@ func TestSummarizeIMChannel_OmitsCredentials(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.True(t, summary.CredentialsConfigured)
+	assert.Equal(t, "ko-KR", summary.Locale)
 	assert.NotContains(t, string(body), "top-secret")
 	assert.NotContains(t, string(body), `"credentials":`)
 }
 
 func TestSummarizeIMChannel_EmptyCredentialsNotConfigured(t *testing.T) {
-	summary := SummarizeIMChannel(IMChannel{Credentials: types.JSON("{}")})
+	summary := SummarizeIMChannel(IMChannel{Credentials: Credentials("{}")})
 	assert.False(t, summary.CredentialsConfigured)
 }

@@ -343,6 +343,7 @@ func TestResolveEffectiveConfigRejectsIncompleteCube(t *testing.T) {
 }
 
 func TestResolveEffectiveConfigCopiesCubeDNSServers(t *testing.T) {
+	t.Setenv("WEKNORA_SANDBOX_ALLOW_PRIVATE_ENDPOINTS", "true")
 	got, err := ResolveEffectiveConfig(&types.TenantSandboxConfig{
 		SandboxType:           "cube",
 		AllowPrivateEndpoints: true,
@@ -359,6 +360,7 @@ func TestResolveEffectiveConfigCopiesCubeDNSServers(t *testing.T) {
 }
 
 func TestResolveEffectiveConfigRejectsInvalidCubeDNS(t *testing.T) {
+	t.Setenv("WEKNORA_SANDBOX_ALLOW_PRIVATE_ENDPOINTS", "true")
 	_, err := ResolveEffectiveConfig(&types.TenantSandboxConfig{
 		SandboxType:           "cube",
 		AllowPrivateEndpoints: true,
@@ -542,6 +544,7 @@ func TestResolveEffectiveConfigKeepsDockerBridgeEgressOpen(t *testing.T) {
 }
 
 func TestResolveEffectiveConfigRejectsPlaintextDockerTCP(t *testing.T) {
+	t.Setenv("WEKNORA_SANDBOX_ALLOW_PRIVATE_ENDPOINTS", "true")
 	_, err := ResolveEffectiveConfig(&types.TenantSandboxConfig{
 		SandboxType:           "docker",
 		AllowPrivateEndpoints: true,
@@ -558,6 +561,7 @@ func TestResolveEffectiveConfigRejectsPlaintextDockerTCP(t *testing.T) {
 // resolved value is what gets dialled — so validating only the stored string
 // would accept a config that cannot work and say so only at the first sandbox.
 func TestResolveEffectiveConfigRejectsResolvedPlaintextDockerTCP(t *testing.T) {
+	t.Setenv("WEKNORA_SANDBOX_ALLOW_PRIVATE_ENDPOINTS", "true")
 	t.Setenv("DOCKER_HOST", "tcp://10.0.0.5:2375")
 
 	_, err := ResolveEffectiveConfig(&types.TenantSandboxConfig{
@@ -672,6 +676,7 @@ func TestResolveEffectiveConfigUsesSkillSnapshotAsE2BTemplate(t *testing.T) {
 
 		require.NoError(t, err)
 		require.Equal(t, "snap-1", eff.E2BTemplate)
+		require.True(t, eff.TemplateFromSnapshot)
 	})
 
 	t.Run("fingerprint mismatch falls back to the base template", func(t *testing.T) {
@@ -685,6 +690,7 @@ func TestResolveEffectiveConfigUsesSkillSnapshotAsE2BTemplate(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "tpl-base", eff.E2BTemplate,
 			"a snapshot whose fingerprint was computed for cube must not override e2b; the session must still boot")
+		require.False(t, eff.TemplateFromSnapshot)
 	})
 
 	t.Run("empty snapshot keeps the base template", func(t *testing.T) {
@@ -914,4 +920,21 @@ func TestSkillImageFingerprintIsStableAndDiscriminating(t *testing.T) {
 	require.Equal(t, a, SkillImageFingerprint("cube", "key-1", "https://a.example.com"))
 	require.NotEqual(t, a, SkillImageFingerprint("cube", "key-2", "https://a.example.com"))
 	require.NotEqual(t, a, SkillImageFingerprint("e2b", "key-1", "https://a.example.com"))
+}
+
+func TestParseSandboxTypeAcceptsHost(t *testing.T) {
+	got, err := ParseSandboxType("host")
+	require.NoError(t, err)
+	require.Equal(t, SandboxTypeHost, got)
+}
+
+// host carries no endpoint or credential, so a bare config is complete.
+func TestHostConfigNeedsNoProviderFields(t *testing.T) {
+	require.Empty(t, MissingRequiredFields(&Config{Type: SandboxTypeHost}))
+}
+
+func TestResolveEffectiveConfigRequiresDeploymentOptInForStoredPrivateConfig(t *testing.T) {
+	t.Setenv("WEKNORA_SANDBOX_ALLOW_PRIVATE_ENDPOINTS", "")
+	_, err := ResolveEffectiveConfig(&types.TenantSandboxConfig{AllowPrivateEndpoints: true}, globalTestConfig())
+	require.ErrorIs(t, err, ErrUnsafeOutboundURL)
 }

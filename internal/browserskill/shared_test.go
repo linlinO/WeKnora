@@ -2,6 +2,7 @@ package browserskill
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -39,6 +40,23 @@ type sharedFixture struct {
 	calls chan map[string]any
 }
 
+func TestAccountReportsConnectedExtensionVersion(t *testing.T) {
+	m, ctx := sharedTestManager(t)
+	scope := Scope{1, "extension-version"}
+	fixture := connectSharedFixture(ctx, t, m, scope, "", "chrome")
+	account, err := m.Account(ctx, scope)
+	require.NoError(t, err)
+	require.True(t, account.Connected)
+	require.Equal(t, bundledExtensionVersion, account.ExtensionVersion)
+
+	require.NoError(t, fixture.ws.Close())
+	require.Eventually(t, func() bool { return !m.Status(scope, "").Connected }, time.Second, 10*time.Millisecond)
+	account, err = m.Account(ctx, scope)
+	require.NoError(t, err)
+	require.NotNil(t, account.Device, "authorization survives a transient disconnection")
+	require.Empty(t, account.ExtensionVersion, "do not display a stale version as the connected extension")
+}
+
 func TestConcurrentCommandsShareAutomaticSessionCreation(t *testing.T) {
 	m, ctx := sharedTestManager(t)
 	s := Scope{1, "auto-start-queue"}
@@ -57,6 +75,101 @@ func TestConcurrentCommandsShareAutomaticSessionCreation(t *testing.T) {
 		require.NoError(t, <-done)
 	}
 	require.NotEmpty(t, m.Status(s, "chat").SessionID)
+}
+
+func TestSharedControlPassesExplicitReceiptsAndExpectations(t *testing.T) {
+	m, ctx := sharedTestManager(t)
+	s := Scope{1, "shared-control"}
+	requests := make(chan map[string]any, 3)
+	connectSharedFixture(ctx, t, m, s, "", "browser", func(
+		f *sharedFixture, id, method string, params map[string]any,
+	) bool {
+		if (method != "tool.cooperate" || params["action"] != "sync") && method != "tool.fill" {
+			return false
+		}
+		requests <- params
+		_ = f.send(map[string]any{"id": id, "result": map[string]any{
+			"context_id": "observed-context", "observation_id": "observed-page", "control_policy": "target",
+		}})
+		return true
+	})
+	require.NoError(t, m.Control(ctx, s, "chat", "select"))
+	_, err := m.Call(ctx, s, "chat", "cooperate", map[string]any{"action": "sync"})
+	require.NoError(t, err)
+	sync := <-requests
+	require.Equal(t, "auto", sync["control_policy"])
+	require.Equal(t, m.Status(s, "chat").SessionID, sync["session_id"])
+	params := map[string]any{
+		"selector": "#name", "value": "new", "context_id": "observed-context", "observation_id": "observed-page",
+		"expect":     []any{map[string]any{"target": "#name", "field": "value", "equals": "  original\n"}},
+		"session_id": "foreign", "browser_instance_id": "foreign",
+	}
+	_, err = m.Call(ctx, s, "chat", "fill", params)
+	require.NoError(t, err)
+	forwarded := <-requests
+	require.Equal(t, sync["session_id"], forwarded["session_id"])
+	require.NotContains(t, forwarded, "browser_instance_id")
+	for _, field := range []string{"context_id", "observation_id", "expect", "selector", "value"} {
+		require.Equal(t, params[field], forwarded[field])
+	}
+	_, err = m.Call(ctx, s, "chat", "fill", map[string]any{"selector": "#name", "value": "unobserved"})
+	var denied *RPCError
+	require.ErrorAs(t, err, &denied)
+	require.Contains(t, string(denied.Data), "cooperation_sync_required")
+	require.Empty(t, requests, "the daemon must not supply a cached receipt for the caller")
+}
+
+func TestScriptCannotSubstituteExpectForTargetObservation(t *testing.T) {
+	m, ctx := sharedTestManager(t)
+	s := Scope{1, "script-guard"}
+	connectSharedFixture(ctx, t, m, s, "", "browser", func(f *sharedFixture, id, method string, p map[string]any) bool {
+		if method != "tool.cooperate" || p["action"] != "sync" {
+			return false
+		}
+		_ = f.send(map[string]any{"id": id, "result": map[string]any{
+			"control_policy": p["control_policy"], "context_id": "ctx", "tab_id": 1,
+		}})
+		return true
+	})
+	for _, policy := range []string{"target", "strict"} {
+		require.NoError(t, m.Control(ctx, s, policy, "select"))
+		_, err := m.Call(ctx, s, policy, "cooperate", map[string]any{"action": "sync", "control_policy": policy})
+		require.NoError(t, err)
+		_, err = m.Call(ctx, s, policy, "evaluate", map[string]any{
+			"context_id": "ctx", "expression": "document.title",
+			"expect": []any{map[string]any{"target": "#title", "field": "exists", "equals": true}},
+		})
+		if policy == "target" {
+			require.ErrorContains(t, err, "observation_id")
+		} else {
+			require.NoError(t, err, "strict policy uses a single-use context")
+		}
+	}
+}
+
+func TestResumeRequiresBrowserControlHandback(t *testing.T) {
+	m, ctx := sharedTestManager(t)
+	s := Scope{1, "browser-hold"}
+	var held atomic.Bool
+	held.Store(true)
+	connectSharedFixture(ctx, t, m, s, "", "browser", func(f *sharedFixture, id, method string, _ map[string]any) bool {
+		if method != "tool.cooperate" {
+			return false
+		}
+		_ = f.send(map[string]any{"id": id, "result": map[string]any{"stopped": held.Load()}})
+		return true
+	})
+	require.NoError(t, m.Control(ctx, s, "chat", "start"))
+	id := m.Status(s, "chat").SessionID
+	_, err := m.Call(ctx, s, "chat", "cooperate", map[string]any{"action": "sync"})
+	require.ErrorContains(t, err, "Return control", "sync must not release a browser-side hold")
+	require.NoError(t, m.Control(ctx, s, "chat", "pause"))
+	require.ErrorContains(t, m.Control(ctx, s, "chat", "resume"), "BrowserSkill browser overlay")
+	require.True(t, m.Status(s, "chat").Paused)
+	held.Store(false)
+	require.NoError(t, m.Control(ctx, s, "chat", "resume"))
+	require.False(t, m.Status(s, "chat").Paused)
+	require.Equal(t, id, m.Status(s, "chat").SessionID)
 }
 
 func (f *sharedFixture) send(v any) error {
@@ -92,8 +205,8 @@ func connectSharedFixture(
 	require.NoError(
 		t,
 		ws.WriteJSON(map[string]any{"id": "handshake", "method": "system.handshake", "params": map[string]any{
-			"client": "browser-skill-extension", "version": "0.3.0",
-			"protocol_version": "1.3", "min_compatible_protocol": "1.0",
+			"client": "browser-skill-extension", "version": bundledExtensionVersion,
+			"protocol_version": "2.0", "min_compatible_protocol": "2.0",
 			"instance_id": claimedID, "label": scope.User,
 			"browser": map[string]string{"name": "chrome", "version": "125"},
 		}}),
@@ -125,6 +238,12 @@ func connectSharedFixture(
 				result = map[string]any{"agent_window_id": 100}
 			case "tool.session_stop":
 				result = map[string]any{"returned_tab_ids": []int{}, "return_failures": []any{}}
+			case "tool.cooperate":
+				if req.Params["action"] == "sync" {
+					result = map[string]any{
+						"context_id": "ctx", "observation_id": "obs", "control_policy": "target", "tab_id": 1,
+					}
+				}
 			case "tool.snapshot":
 				result = map[string]any{"text": scope.key(), "ref_count": 0, "tab_id": 1}
 			case "tool.screenshot":
@@ -161,9 +280,9 @@ func connectSharedFixture(
 					return
 				}
 				result = map[string]any{"cancelled": true}
-			case "gateway.task_preview":
+			case "ui.task_preview":
 				result = map[string]any{"image_base64": "dGVzdA==", "format": "jpeg"}
-			case "gateway.task_focus":
+			case "ui.task_focus":
 				result = map[string]any{"focused": true}
 			case "system.ping":
 				result = map[string]any{"pong": true}
@@ -594,8 +713,19 @@ func TestWindowInterruptResumesSameTask(t *testing.T) {
 			require.ErrorContains(t, err, "paused")
 			require.NoError(t, m.Control(ctx, s, "chat", "resume"))
 			require.Equal(t, id, m.Status(s, "chat").SessionID)
-			_, err = m.Call(ctx, s, "chat", "navigate", map[string]any{"url": "https://continued.example"})
-			require.NoError(t, err, "the first action after explicit resume must not consume a stale interrupt")
+			require.Empty(t, f.calls, "resume must not replay the interrupted navigation")
+			// Only an explicit sync reconciles the previous operation's uncertain outcome in 2.0.
+			synced, err := m.Call(ctx, s, "chat", "cooperate", map[string]any{"action": "sync"})
+			require.NoError(t, err)
+			var receipt map[string]any
+			require.NoError(t, json.Unmarshal(synced, &receipt))
+			require.NotEmpty(t, receipt["observation_id"])
+			_, err = m.Call(ctx, s, "chat", "navigate", map[string]any{
+				"url": "https://continued.example", "context_id": receipt["context_id"],
+				"observation_id": receipt["observation_id"],
+			})
+			require.NoError(t, err)
+			require.Equal(t, "https://continued.example", (<-f.calls)["url"])
 		})
 	}
 }
@@ -736,7 +866,7 @@ func TestFinishTurnUsesOfficialLifecycleWithoutGatewayCalls(t *testing.T) {
 			connectSharedFixture(ctx, t, owner, scope, "", "browser", func(
 				f *sharedFixture, id, method string, _ map[string]any,
 			) bool {
-				if !strings.HasPrefix(method, "gateway.") {
+				if !strings.HasPrefix(method, "ui.") {
 					return false
 				}
 				gatewayCalls.Add(1)
@@ -830,4 +960,64 @@ func TestBorrowConfirmationBudgetReachesExtension(t *testing.T) {
 			require.False(t, m.Status(s, "chat").NeedsHelp)
 		})
 	}
+}
+
+func TestLastTabCloseRequiresExplicitPlaceholderAndFreshContext(t *testing.T) {
+	m, ctx := sharedTestManager(t)
+	s := Scope{1, "last-tab"}
+	var mu sync.Mutex
+	var methods []string
+	tabs := []map[string]any{{"tab_id": 7, "window_id": 100, "scope": "agent"}}
+	connectSharedFixture(ctx, t, m, s, "", "browser", func(
+		f *sharedFixture, id, method string, params map[string]any,
+	) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		var result any
+		switch method {
+		case "tool.tab_list":
+			result = map[string]any{"tabs": tabs}
+		case "tool.tab_create":
+			tabs = append(tabs, map[string]any{"tab_id": 8, "window_id": 100, "scope": "agent"})
+			result = map[string]any{"tab_id": 8, "window_id": 100, "url": "about:blank"}
+		case "tool.cooperate":
+			if params["action"] == "status" {
+				return false
+			}
+			result = map[string]any{"context_id": "fresh", "observation_id": "page"}
+		case "tool.tab_close":
+			if params["context_id"] != "fresh" || params["observation_id"] != "page" {
+				_ = f.send(map[string]any{"id": id, "error": map[string]string{
+					"code": "permission_denied", "message": "control context invalidated by tab_create",
+				}})
+				return true
+			}
+			result = map[string]any{"tab_id": params["tab_id"]}
+		default:
+			return false
+		}
+		methods = append(methods, method)
+		_ = f.send(map[string]any{"id": id, "result": result})
+		return true
+	})
+	require.NoError(t, m.Control(ctx, s, "chat", "select"))
+	_, err := m.Call(ctx, s, "chat", "tab_close", map[string]any{"tab_id": 7, "context_id": "old"})
+	require.ErrorContains(t, err, "Before closing the last tab")
+	mu.Lock()
+	require.Equal(t, []string{"tool.tab_list"}, methods, "preflight cannot mutate tabs or refresh caller evidence")
+	require.Len(t, tabs, 1)
+	methods = nil
+	mu.Unlock()
+	_, err = m.Call(ctx, s, "chat", "tab_create", map[string]any{"url": "about:blank", "active": false})
+	require.NoError(t, err)
+	_, err = m.Call(ctx, s, "chat", "cooperate", map[string]any{"action": "sync", "tab_id": 7})
+	require.NoError(t, err)
+	_, err = m.Call(ctx, s, "chat", "tab_close", map[string]any{
+		"tab_id": 7, "context_id": "fresh", "observation_id": "page",
+	})
+	require.NoError(t, err)
+	mu.Lock()
+	require.Equal(t, []string{"tool.tab_create", "tool.cooperate", "tool.tab_list", "tool.tab_close"}, methods)
+	mu.Unlock()
+	require.False(t, m.Status(s, "chat").Paused)
 }

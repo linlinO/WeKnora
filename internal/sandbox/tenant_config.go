@@ -22,11 +22,25 @@ package sandbox
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/types"
 )
+
+// CheckPrivateEndpointPolicy is also applied to previously saved configs.
+// A workspace admin alone cannot opt the deployment into private networking.
+func CheckPrivateEndpointPolicy(cfg *types.TenantSandboxConfig) error {
+	if cfg != nil && cfg.AllowPrivateEndpoints &&
+		!strings.EqualFold(os.Getenv("WEKNORA_SANDBOX_ALLOW_PRIVATE_ENDPOINTS"), "true") {
+		return fmt.Errorf(
+			"%w: private sandbox endpoints require deployment opt-in (WEKNORA_SANDBOX_ALLOW_PRIVATE_ENDPOINTS)",
+			ErrUnsafeOutboundURL,
+		)
+	}
+	return nil
+}
 
 // ResolveEffectiveConfig returns the Config to build a tenant's sandbox manager
 // from, or an error when the stored config is unsafe (ErrUnsafeOutboundURL) or
@@ -41,6 +55,9 @@ func ResolveEffectiveConfig(
 ) (*Config, error) {
 	if global == nil {
 		return nil, fmt.Errorf("sandbox: global config is required")
+	}
+	if err := CheckPrivateEndpointPolicy(tenantCfg); err != nil {
+		return nil, err
 	}
 	effective := *global
 	if tenantCfg == nil {
@@ -135,22 +152,25 @@ func ResolveEffectiveConfig(
 	case SandboxTypeDocker:
 		applyDockerRuntimeDefaults(&effective)
 	}
-	// A skill snapshot is a template ID (Cube/E2B) or an image tag (Docker),
-	// so overriding that field here is the entire session-side change.
-	// Everything downstream keeps reading CubeTemplate / E2BTemplate /
-	// DockerImage and needs no knowledge of skills.
+	// A skill snapshot is a template ID (Cube/E2B) or an image tag (Docker).
+	// Downstream still reads CubeTemplate / E2BTemplate / DockerImage.
+	// TemplateFromSnapshot tells the E2B adapter this ID is a snapshot, so it
+	// can omit the env and function-config fields Aliyun refuses to override.
+	effective.TemplateFromSnapshot = false
 	switch effective.Type {
 	case SandboxTypeCube:
 		if snapshot := skillImageTemplateOverride(
 			tenantCfg.SkillImage, "cube", effective.CubeAPIKey, effective.CubeAPIURL,
 		); snapshot != "" {
 			effective.CubeTemplate = snapshot
+			effective.TemplateFromSnapshot = true
 		}
 	case SandboxTypeE2B:
 		if snapshot := skillImageTemplateOverride(
 			tenantCfg.SkillImage, "e2b", effective.E2BAPIKey, effective.E2BAPIURL,
 		); snapshot != "" {
 			effective.E2BTemplate = snapshot
+			effective.TemplateFromSnapshot = true
 		}
 	case SandboxTypeDocker:
 		// Deliberately computed from the STORED docker block, not from
@@ -242,6 +262,8 @@ func ParseSandboxType(raw string) (SandboxType, error) {
 		return SandboxTypeE2B, nil
 	case SandboxTypeDocker:
 		return SandboxTypeDocker, nil
+	case SandboxTypeHost:
+		return SandboxTypeHost, nil
 	case SandboxTypeDisabled:
 		return SandboxTypeDisabled, nil
 	default:

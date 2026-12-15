@@ -1,19 +1,26 @@
 // @ts-nocheck
 <script setup lang="ts">
-import { ref, shallowRef, watch, onMounted, onUnmounted, nextTick, defineAsyncComponent } from 'vue';
-import { previewKnowledgeFile } from '@/api/knowledge-base/index';
+import { indexEmbeddedSourceImages } from '@/utils/sourceImage';
+import { ref, shallowRef, watch, onMounted, onUnmounted, onErrorCaptured, nextTick, defineAsyncComponent } from 'vue';
+import { getKnowledgeDetails, listKnowledgeFiles, previewKnowledgeFile } from '@/api/knowledge-base/index';
 import { previewTemporaryAttachment } from '@/api/chat/temporary-attachments';
 import { downloadArtifact } from '@/api/chat';
-import hljs from 'highlight.js';
-import 'highlight.js/styles/github.css';
+import { highlightCode } from '@/utils/highlight';
 import 'katex/dist/katex.min.css';
 import { useI18n } from 'vue-i18n';
-import { sanitizeHTML, sanitizeMarkdownHTML } from '@/utils/security';
+import { sanitizeHTML, sanitizeMarkdownHTML, hydrateProtectedFileImages } from '@/utils/security';
+import { resolveProtectedFileAccess, type ProtectedFileAccessContext } from '@/utils/protectedFileAccess';
 import { preparePptxPreview, isCompletePptxRender } from '@/utils/pptxPreview';
+import { findMarkdownSourceRange } from '@/utils/markdownSourceLocate';
 import { renderDocumentPreviewMarkdown } from '@/utils/documentPreviewMarkdown';
+import {
+  neutralizeRelativePreviewImages,
+  PREVIEW_IMAGE_PAGE_SIZE,
+  rewriteKnowledgeMarkdownImages,
+} from '@/utils/markdownPreviewImages';
 import { buildHtmlPreview } from '@/utils/htmlPreview';
-import { openMermaidFullscreen } from '@/utils/mermaidViewer';
-import { renderMermaidToSvg } from '@/utils/mermaidShared';
+import MermaidFilePreview from './mermaid-file/MermaidFilePreview.vue';
+import { renderMermaidImages } from './mermaid-file/renderImages';
 import {
   FILE_PREVIEW_SNIFF_BYTES,
   getHighlightLang as resolveHighlightLang,
@@ -26,15 +33,33 @@ import {
   isValidUTF8,
   type FilePreviewKind,
 } from '@/utils/filePreview';
+import {
+  findInText,
+  sourceQuoteText,
+  type SourceLocateRequest,
+  type SourceLocator,
+} from '@/utils/sourceLocator';
+import {
+  buildTextIndex,
+  findTextRange,
+  highlightElements,
+  highlightRanges,
+  rangeForOffsets,
+  scrollRectIntoContainer,
+} from '@/utils/sourceLocatorDom';
+import { matchSpreadsheetSourceRows, spreadsheetScopeCovered } from '@/utils/spreadsheetSource';
+import { renderEpubPreview } from '@/utils/epubPreview';
 
 
 const VueOfficePptx = defineAsyncComponent(() => import('@vue-office/pptx'));
+const PdfSourceViewer = defineAsyncComponent(() => import('@/components/source-preview/PdfSourceViewer.vue'));
 
 const { t } = useI18n();
 
 const props = defineProps<{
   sourceBlob?: Blob;
   knowledgeId?: string;
+  knowledgeBaseId?: string;
   sessionId?: string;
   attachmentId?: string;
   messageId?: string;
@@ -45,27 +70,66 @@ const props = defineProps<{
   fillHeight?: boolean;
   /** Place preview actions beside the host header's download button. */
   toolbarTarget?: HTMLElement | null;
+  /**
+   * Source mode renders PDFs with pdf.js instead of the browser viewer so a
+   * citation can be scrolled to and highlighted.
+   */
+  sourceMode?: boolean;
+  /** Where to scroll and what to highlight once the file is rendered. */
+  locate?: SourceLocateRequest | null;
+}>();
+
+export type SourceLocateResult = { found: boolean; precise: boolean; granularity?: string; reason?: string };
+
+const emit = defineEmits<{
+  located: [result: SourceLocateResult];
 }>();
 
 const loading = ref(false);
 const error = ref('');
+// Async renderer setup/mount failures do not emit the renderer's `error` event.
+// Surface them in the preview instead of leaving an empty document area.
+onErrorCaptured((err) => {
+  error.value = t('preview.loadFailed');
+  loading.value = false;
+  console.error('Document renderer failed:', err);
+  return false;
+});
 const previewType = ref<FilePreviewKind>('unsupported');
 const blobUrl = ref('');
 const textContent = ref('');
 const highlightedCode = ref('');
 const markdownHtml = ref('');
 const excelHtml = ref('');
-const mermaidSvg = ref('');
+const mermaidSource = ref<string | null>(null);
+let loadedMermaidBlob: Blob | undefined;
 const htmlViewMode = ref<'render' | 'source'>('render');
 const pptxData = shallowRef<ArrayBuffer | null>(null);
+const pdfData = shallowRef<ArrayBuffer | null>(null);
+const epubHtml = ref('');
+let epubObjectUrls: string[] = [];
+let excelSheetNames: string[] = [];
+let previewExt = '';
 let pptxSlideCount = 0;
 function onPptxRendered(result: unknown) {
-  if (!isCompletePptxRender(result, pptxSlideCount)) error.value = t('preview.loadFailed');
+  if (!isCompletePptxRender(result, pptxSlideCount)) {
+    error.value = t('preview.loadFailed');
+    return;
+  }
+  scheduleLocate();
 }
 const docxContainer = ref<HTMLElement | null>(null);
 const imageNaturalWidth = ref(0);
 const imageNaturalHeight = ref(0);
 let loadedForId = '';
+let resolvedKnowledgeBaseId = '';
+let markdownImageGeneration = 0;
+let markdownImageUrls: string[] = [];
+
+function revokeMarkdownImageUrls() {
+  for (const url of markdownImageUrls) URL.revokeObjectURL(url);
+  markdownImageUrls = [];
+}
 
 const isFullscreen = ref(false);
 const previewRoot = ref<HTMLElement | null>(null);
@@ -224,6 +288,7 @@ async function renderDocx(blob: Blob) {
       trimXmlDeclaration: true,
       useBase64URL: true,
     });
+    if (docxContainer.value) await indexEmbeddedSourceImages(docxContainer.value);
   }
 }
 
@@ -254,6 +319,7 @@ async function renderExcel(blob: Blob, fileType?: string) {
     workbook = XLSX.read(arrayBuffer, { type: 'array' });
   }
 
+  excelSheetNames = [...workbook.SheetNames];
   let html = '';
   workbook.SheetNames.forEach((name, sheetIdx) => {
     const sheet = workbook.Sheets[name];
@@ -269,25 +335,59 @@ async function renderExcel(blob: Blob, fileType?: string) {
 }
 
 async function renderText(blob: Blob, fileType: string) {
-  let text = await blob.text();
+  renderTextContent(await blob.text(), fileType);
+}
+
+function renderTextContent(text: string, fileType: string) {
   if (shouldPrettyPrintJson(fileType)) {
     text = prettyPrintJson(text);
   }
   textContent.value = text;
 
   const lang = getHighlightLang(fileType);
-  if (lang && hljs.getLanguage(lang)) {
-    try {
-      highlightedCode.value = hljs.highlight(text, { language: lang }).value;
-      return;
-    } catch { /* fallthrough */ }
-  }
-  const auto = hljs.highlightAuto(text);
-  highlightedCode.value = auto.value;
+  highlightedCode.value = highlightCode(text, lang).html;
 }
 
-async function renderMarkdown(blob: Blob) {
+const markdownBody = ref<HTMLElement | null>(null);
+
+watch([() => props.active, markdownHtml, markdownBody], ([active, , body], _, onCleanup) => {
+  if (!active || !body) return;
+  const blocks = [...body.querySelectorAll<HTMLPreElement>('pre[data-preview-mermaid]:not([hidden])')];
+  if (!blocks.length) return;
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
+  void renderMarkdownDiagrams(blocks, controller.signal);
+}, { flush: 'post' });
+
+async function renderMarkdownDiagrams(blocks: HTMLPreElement[], signal: AbortSignal) {
+  try {
+    const images = await renderMermaidImages(blocks.map(block => block.textContent ?? ''), signal);
+    const replaced = await Promise.all(blocks.map(async (block, index) => {
+      const src = images[index];
+      if (!src || signal.aborted) return false;
+      const image = document.createElement('img');
+      image.className = 'markdown-mermaid-diagram';
+      image.alt = t('mermaid.diagram');
+      image.src = src;
+      // Keep the source visible if the browser cannot load the generated image.
+      await image.decode().catch(() => {});
+      if (!image.naturalWidth || signal.aborted || !block.isConnected) return false;
+      block.after(image);
+      // Keep the original text in the source index for citations that span the diagram.
+      block.hidden = true;
+      return true;
+    }));
+    if (!signal.aborted && replaced.some(Boolean)) scheduleLocate();
+  } catch {
+    // The sanitized code blocks remain visible if the renderer is unavailable.
+  }
+}
+
+async function renderMarkdown(blob: Blob, generation: number, sourceKey: string) {
   const text = await blob.text();
+  if (generation !== markdownImageGeneration || getPreviewSourceKey() !== sourceKey) {
+    return;
+  }
 
   // 校验文本内容是否有效
   if (!text || typeof text !== 'string') {
@@ -295,13 +395,139 @@ async function renderMarkdown(blob: Blob) {
     return;
   }
 
-  markdownHtml.value = renderDocumentPreviewMarkdown(text);
+  revokeMarkdownImageUrls();
+  const previewOptions = {
+    // 预览工具栏已经显示文件名；正文第一行的同名 H1 属于重复标题。
+    titles: [props.fileName],
+    renderMermaid: true,
+  };
+  // Relative images stay on a data URI unless a sibling file replaces them.
+  // Painting the original href makes the browser request it from the page route.
+  let source = props.knowledgeId ? neutralizeRelativePreviewImages(text) : text;
+  if (props.knowledgeId) {
+    markdownHtml.value = renderDocumentPreviewMarkdown(source, undefined, previewOptions);
+    try {
+      const rewritten = await rewriteKnowledgeMarkdownImages(text, props.knowledgeId, {
+        getKnowledge: async (id) => {
+          const res = await getKnowledgeDetails(id);
+          const data = res?.data || res;
+          if (!data || typeof data !== 'object') return null;
+          if (
+            generation === markdownImageGeneration &&
+            getPreviewSourceKey() === sourceKey &&
+            typeof data.knowledge_base_id === 'string' &&
+            data.knowledge_base_id.trim()
+          ) {
+            resolvedKnowledgeBaseId = data.knowledge_base_id.trim();
+          }
+          return {
+            knowledgeBaseId: data.knowledge_base_id || '',
+            folderPath: data.folder_path || '',
+          };
+        },
+        listFiles: async (knowledgeBaseId, folderPath, page) => {
+          const res = await listKnowledgeFiles(knowledgeBaseId, {
+            page,
+            page_size: PREVIEW_IMAGE_PAGE_SIZE,
+            folder_path: folderPath,
+          });
+          const rows = Array.isArray(res?.data) ? res.data : [];
+          return {
+            total: Number(res?.total ?? rows.length),
+            rows: rows.map((row: { id?: string; file_name?: string; folder_path?: string }) => ({
+              id: String(row?.id || ''),
+              fileName: String(row?.file_name || ''),
+              folderPath: row?.folder_path || '',
+            })),
+          };
+        },
+        loadPreview: (id) => previewKnowledgeFile(id),
+      });
+      if (generation !== markdownImageGeneration || getPreviewSourceKey() !== sourceKey) {
+        for (const url of rewritten.objectUrls) URL.revokeObjectURL(url);
+        return;
+      }
+      markdownImageUrls = rewritten.objectUrls;
+      source = neutralizeRelativePreviewImages(rewritten.markdown);
+    } catch (err) {
+      console.warn('Relative markdown images were left unresolved', err);
+    }
+  }
+  if (generation !== markdownImageGeneration || getPreviewSourceKey() !== sourceKey) return;
+  markdownHtml.value = renderDocumentPreviewMarkdown(source, undefined, previewOptions);
 }
 
 function onImageLoad(e: Event) {
   const img = e.target as HTMLImageElement;
   imageNaturalWidth.value = img.naturalWidth;
   imageNaturalHeight.value = img.naturalHeight;
+}
+
+async function resolveMarkdownFileAccess(
+  sourceKey: string,
+  generation: number,
+): Promise<ProtectedFileAccessContext | undefined> {
+  const kbId = (props.knowledgeBaseId || resolvedKnowledgeBaseId || '').trim();
+  if (kbId) {
+    return { mode: 'knowledgeBase', kbId };
+  }
+  const sessionId = (props.sessionId || '').trim();
+  const messageId = (props.messageId || '').trim();
+  if (sessionId && messageId) {
+    return { mode: 'message', sessionId, messageId };
+  }
+  const knowledgeId = (props.knowledgeId || '').trim();
+  if (!knowledgeId || !previewContent.value?.querySelector('img[data-protected-src]')) {
+    return undefined;
+  }
+  try {
+    const res = await getKnowledgeDetails(knowledgeId);
+    if (generation !== markdownImageGeneration || getPreviewSourceKey() !== sourceKey) {
+      return undefined;
+    }
+    const data = res?.data || res;
+    const fetchedKbId = typeof data?.knowledge_base_id === 'string' ? data.knowledge_base_id.trim() : '';
+    if (fetchedKbId) {
+      resolvedKnowledgeBaseId = fetchedKbId;
+      return { mode: 'knowledgeBase', kbId: fetchedKbId };
+    }
+  } catch {
+    // Fall through to the default auth plane if metadata cannot be loaded.
+  }
+  return undefined;
+}
+
+async function hydratePreviewMarkdownImages(sourceKey: string, generation: number): Promise<void> {
+  await nextTick();
+  if (generation !== markdownImageGeneration || getPreviewSourceKey() !== sourceKey || !previewContent.value) {
+    return;
+  }
+  const access = await resolveMarkdownFileAccess(sourceKey, generation);
+  if (generation !== markdownImageGeneration || getPreviewSourceKey() !== sourceKey || !previewContent.value) {
+    return;
+  }
+  await hydrateProtectedFileImages(previewContent.value, access);
+  // Markdown artifacts can embed same-workspace images that appear only inside
+  // the artifact body (not in message.Content / AgentSteps). The message proxy
+  // rejects those with 403; retry only still-unhydrated nodes against the
+  // default tenant-scoped /files proxy so owners keep access without weakening
+  // cross-tenant or embed isolation.
+  if (
+    access?.mode === 'message' &&
+    resolveProtectedFileAccess(access).mode === 'message' &&
+    generation === markdownImageGeneration &&
+    getPreviewSourceKey() === sourceKey &&
+    previewContent.value
+  ) {
+    const unhydrated = Array.from(
+      previewContent.value.querySelectorAll<HTMLImageElement>('img[data-protected-src]'),
+    ).filter(
+      (img) => img.dataset.authHydrated !== '1' && img.getAttribute('data-protected-hidden') !== '1',
+    );
+    if (unhydrated.length > 0) {
+      await hydrateProtectedFileImages({ querySelectorAll: () => unhydrated } as unknown as ParentNode);
+    }
+  }
 }
 
 function getPreviewSourceKey(): string {
@@ -347,31 +573,21 @@ async function fetchPreviewBlob(): Promise<Blob> {
   throw new Error('Missing preview source');
 }
 
-async function renderMermaid(blob: Blob) {
-  const text = await blob.text();
-  const svg = await renderMermaidToSvg(text, `file-preview-mermaid-${Date.now()}`);
-  if (svg) {
-    mermaidSvg.value = sanitizeMarkdownHTML(svg);
-    return;
-  }
+function mermaidFallback(source: string) {
+  if (!props.active || mermaidSource.value !== source) return;
   previewType.value = 'text';
-  await renderText(new Blob([text], { type: 'text/plain' }), 'mmd');
-}
-
-async function openMermaid() {
-  const svg = mermaidSvg.value;
-  if (!svg) return;
-  // The diagram viewer mounts on body, outside the native fullscreen element.
-  await exitPreviewFullscreen();
-  if (props.active && previewRoot.value?.isConnected) openMermaidFullscreen(svg);
+  renderTextContent(source, 'mmd');
 }
 
 async function loadPreview() {
   const sourceKey = getPreviewSourceKey();
   if (!sourceKey) return;
-  if (loadedForId === sourceKey) return;
+  const sourceBlob = props.sourceBlob;
+  if (loadedForId === sourceKey && (!loadedMermaidBlob || loadedMermaidBlob === sourceBlob)) return;
 
   cleanup();
+  const generation = markdownImageGeneration;
+  const isStaleLoad = () => generation !== markdownImageGeneration || getPreviewSourceKey() !== sourceKey;
   loading.value = true;
   error.value = '';
   htmlViewMode.value = allowsHtmlScriptPreview() ? 'render' : 'source';
@@ -381,9 +597,11 @@ async function loadPreview() {
 
   try {
     const rawBlob = await fetchPreviewBlob();
+    if (isStaleLoad()) return;
     let kind = resolvePreviewKind(ft);
     if (kind === 'unsupported') {
       const sample = new Uint8Array(await rawBlob.slice(0, FILE_PREVIEW_SNIFF_BYTES).arrayBuffer());
+      if (isStaleLoad()) return;
       const sniffed = sniffPreview(sample);
       kind = sniffed.kind;
       if (sniffed.ext) ft = sniffed.ext;
@@ -400,18 +618,40 @@ async function loadPreview() {
 
     loading.value = false;
     await nextTick();
+    if (isStaleLoad()) return;
 
+    previewExt = ft;
     switch (kind) {
-      case 'pdf':
+      case 'pdf': {
+        if (props.sourceMode) {
+          const buf = await blob.arrayBuffer();
+          if (isStaleLoad()) return;
+          pdfData.value = buf;
+        } else {
+          blobUrl.value = URL.createObjectURL(blob);
+        }
+        break;
+      }
       case 'image':
       case 'audio':
       case 'video': {
         blobUrl.value = URL.createObjectURL(blob);
         break;
       }
+      case 'epub': {
+        const rendered = await renderEpubPreview(await blob.arrayBuffer());
+        if (isStaleLoad()) {
+          for (const url of rendered.objectUrls) URL.revokeObjectURL(url);
+          return;
+        }
+        epubObjectUrls = rendered.objectUrls;
+        epubHtml.value = sanitizeHTML(rendered.html);
+        break;
+      }
       case 'html': {
         if (allowsHtmlScriptPreview()) {
           const previewHtml = buildHtmlPreview(await blob.text());
+          if (isStaleLoad()) return;
           blobUrl.value = URL.createObjectURL(new Blob([previewHtml], { type: 'text/html;charset=utf-8' }));
         }
         await renderText(blob, ft || 'html');
@@ -430,30 +670,46 @@ async function loadPreview() {
         break;
       }
       case 'markdown': {
-        await renderMarkdown(blob);
+        await renderMarkdown(blob, generation, sourceKey);
+        if (isStaleLoad()) return;
+        // Markdown 里的 resource:// 等受保护图片需要按知识库/消息作用域带鉴权换 blob，
+        // 避免跨空间共享知识库退回租户级 /files 返回 403。已换过的元素幂等跳过。
+        await hydratePreviewMarkdownImages(sourceKey, generation);
         break;
       }
       case 'pptx': {
         const prepared = await preparePptxPreview(await blob.arrayBuffer());
-        if (getPreviewSourceKey() !== sourceKey || !props.active) return;
+        if (isStaleLoad() || !props.active) return;
         pptxSlideCount = prepared.slideCount;
         pptxData.value = prepared.data;
         break;
       }
       case 'mermaid': {
-        await renderMermaid(blob);
+        const source = await blob.text();
+        if (!isStaleLoad() && props.sourceBlob === sourceBlob && props.active) {
+          loadedMermaidBlob = sourceBlob;
+          mermaidSource.value = source;
+        }
         break;
       }
     }
+    if (isStaleLoad()) return;
+    // PPTX renders asynchronously and locates from its rendered event.
+    if (kind !== 'pptx') scheduleLocate();
   } catch (err: any) {
+    if (generation !== markdownImageGeneration) return;
     console.error('Document preview failed:', err);
     error.value = err?.message || t('preview.loadFailed');
   } finally {
-    loading.value = false;
+    if (generation === markdownImageGeneration) {
+      loading.value = false;
+    }
   }
 }
 
 function cleanup() {
+  markdownImageGeneration += 1;
+  revokeMarkdownImageUrls();
   if (blobUrl.value) {
     URL.revokeObjectURL(blobUrl.value);
     blobUrl.value = '';
@@ -462,17 +718,387 @@ function cleanup() {
   highlightedCode.value = '';
   markdownHtml.value = '';
   excelHtml.value = '';
-  mermaidSvg.value = '';
+  mermaidSource.value = null;
+  loadedMermaidBlob = undefined;
   htmlViewMode.value = 'render';
   pptxData.value = null;
+  pdfData.value = null;
+  for (const url of epubObjectUrls) URL.revokeObjectURL(url);
+  epubObjectUrls = [];
+  epubHtml.value = '';
+  excelSheetNames = [];
+  clearLocateMarks();
   pptxSlideCount = 0;
   imageNaturalWidth.value = 0;
   imageNaturalHeight.value = 0;
   loadedForId = '';
+  resolvedKnowledgeBaseId = '';
   if (docxContainer.value) {
     docxContainer.value.innerHTML = '';
   }
 }
+
+// ── Citation locating ──
+// Each preview kind reveals a SourceLocateRequest its own way: structural
+// locators first (page, block, slide, rows, section, time), then the quoted
+// text inside whatever they narrowed down, then the quotes anywhere.
+
+type ImageMark = { left: number; top: number; width: number; height: number };
+const imageMarks = ref<ImageMark[]>([]);
+const audioQuote = ref('');
+const audioRange = ref('');
+let clearLocate: Array<() => void> = [];
+
+function clearLocateMarks() {
+  for (const clear of clearLocate) clear();
+  clearLocate = [];
+  imageMarks.value = [];
+  audioQuote.value = '';
+  audioRange.value = '';
+}
+
+let locateScheduled = false;
+function scheduleLocate() {
+  if (!props.locate || locateScheduled) return;
+  locateScheduled = true;
+  void nextTick(() => {
+    locateScheduled = false;
+    applyLocate();
+  });
+}
+
+watch(
+  () => props.locate?.token,
+  () => {
+    if (loadedForId && !loading.value) scheduleLocate();
+  },
+);
+
+const NOT_FOUND: SourceLocateResult = { found: false, precise: false };
+
+function findQuoteRange(root: Node | null | undefined, quotes: string[]): Range | null {
+  if (!root) return null;
+  const index = buildTextIndex(root);
+  for (const quote of quotes) {
+    const range = findTextRange(root, quote, index);
+    if (range) return range;
+  }
+  return null;
+}
+
+function reveal(container: Element | null | undefined, target: Range | Element | null | undefined) {
+  if (!container || !target) return;
+  scrollRectIntoContainer(container, target.getBoundingClientRect());
+}
+
+function commitMarks(ranges: Range[], elements: Element[]) {
+  if (ranges.length) clearLocate.push(highlightRanges(ranges));
+  if (elements.length) clearLocate.push(highlightElements(elements));
+}
+
+/** Reveal the first quote found under `root`, scrolling `container`. */
+function locateQuote(root: Element | null | undefined, container: Element | null | undefined, quotes: string[]): SourceLocateResult {
+  const range = findQuoteRange(root, quotes);
+  if (!range) return NOT_FOUND;
+  commitMarks([range], []);
+  reveal(container, range);
+  return { found: true, precise: true };
+}
+
+/** Only exact evidence may narrow a structural source region. */
+function evidenceQuotes(request: SourceLocateRequest): string[] {
+  return request.scope ? [request.scope] : request.quotes;
+}
+
+function locateDocx(request: SourceLocateRequest): SourceLocateResult {
+  const root = docxContainer.value;
+  if (!root) return NOT_FOUND;
+  const blocks = Array.from(root.querySelectorAll('section > article')).flatMap((article) =>
+    Array.from(article.children).filter((c) => c.tagName === 'P' || c.tagName === 'TABLE'),
+  );
+  if (request.imageDigest) {
+    const images = [...root.querySelectorAll('img')].filter(image => image.dataset.sourceImageDigest === request.imageDigest);
+    if (images.length !== 1) return { ...NOT_FOUND, ...(images.length > 1 ? { reason: 'ambiguous' } : {}) };
+    commitMarks([], images); reveal(root, images[0]);
+    return { found: true, precise: false, granularity: 'block' };
+  }
+  if (request.imageContext) {
+    const { before: beforeQuote, after: afterQuote } = request.imageContext;
+    const before = beforeQuote ? findQuoteRange(root, [beforeQuote]) : null;
+    const after = afterQuote ? findQuoteRange(root, [afterQuote]) : null;
+    if ((beforeQuote && !before) || (afterQuote && !after) || (!before && !after)) return NOT_FOUND;
+    const from = before?.cloneRange() || document.createRange();
+    const to = after?.cloneRange() || document.createRange();
+    if (before) from.collapse(false);
+    else { from.selectNodeContents(root); from.collapse(true); }
+    if (after) to.collapse(true);
+    else { to.selectNodeContents(root); to.collapse(false); }
+    // A chunk can end immediately after its image. In that case bound the
+    // search by the next nonempty original paragraph, not the document end.
+    for (const block of blocks) {
+      if (!block.textContent?.trim()) continue;
+      const range = document.createRange(); range.selectNodeContents(block);
+      if (!after && range.compareBoundaryPoints(Range.START_TO_START, from) >= 0) { to.setStartBefore(block); to.collapse(true); break; }
+      if (!before && range.compareBoundaryPoints(Range.END_TO_END, to) <= 0) { from.setStartAfter(block); from.collapse(true); }
+    }
+    const images = [...root.querySelectorAll('img')].filter(image => {
+      const range = document.createRange(); range.selectNode(image);
+      return range.compareBoundaryPoints(Range.START_TO_START, from) >= 0 &&
+        range.compareBoundaryPoints(Range.END_TO_END, to) <= 0;
+    });
+    if (images.length !== 1) return NOT_FOUND;
+    commitMarks([], images); reveal(root, images[0]);
+    return { found: true, precise: false, granularity: 'block' };
+  }
+  const excerpt = request.quotes.length === 1 ? request.quotes[0] : '';
+  if (excerpt && request.scope && excerpt !== request.scope && findInText(request.scope, excerpt)) {
+    const range = findQuoteRange(root, [excerpt]);
+    if (range) { commitMarks([range], []); reveal(root, range); return { found: true, precise: true }; }
+  }
+  const ranges: Range[] = [];
+  let missed = false, partial = false, narrowed = false;
+  for (const loc of request.locators.filter((l) => l.type === 'docx' && l.mapping === 'exact' && l.block)) {
+    const el = blocks[(loc.block as number) - 1];
+    const quote = sourceQuoteText(loc.quote || '');
+    const sentence = request.sentence && findInText(quote, request.sentence) ? request.sentence : '';
+    // Pagination may split Word paragraphs. Revalidate the complete quote
+    // globally before accepting a shifted block, and reject duplicate matches.
+    const region = quote ? findQuoteRange(el, [quote]) || findQuoteRange(root, [quote]) : null;
+    if (!region) { missed = true; continue; }
+    const range = sentence ? findQuoteRange(region.commonAncestorContainer.nodeType === Node.TEXT_NODE ? region.commonAncestorContainer.parentElement : region.commonAncestorContainer, [sentence]) : region;
+    ranges.push(range || region);
+    narrowed ||= !!sentence && !!range;
+    partial ||= !!loc.partial;
+  }
+  if (!ranges.length) return locateQuote(root, root, evidenceQuotes(request));
+  const complete = !missed && (!partial || narrowed || !!findQuoteRange(root, evidenceQuotes(request)));
+  commitMarks(ranges, []);
+  reveal(root, ranges[0]);
+  return { found: true, precise: complete, ...(!complete ? { reason: 'partial' } : {}) };
+}
+
+function locatePptx(request: SourceLocateRequest): SourceLocateResult {
+  const box = previewContent.value;
+  if (!box) return NOT_FOUND;
+  const slides = Array.from(box.querySelectorAll('.pptx-preview-slide-wrapper'));
+  const locators = request.locators.filter((l) => l.type === 'slide' && l.mapping === 'exact' && !l.partial && l.slide);
+  if (!locators.length) return locateQuote(box, box, evidenceQuotes(request));
+  const ranges: Range[] = [], regions: Element[] = [];
+  for (const loc of locators) {
+    const slide = slides[(loc.slide as number) - 1];
+    if (!slide) return NOT_FOUND;
+    const own = slide.querySelector('.slide-wrapper') || slide;
+    const range = loc.quote ? findQuoteRange(own, [loc.quote]) : null;
+    if (range) ranges.push(range); else regions.push(slide);
+  }
+  commitMarks(ranges, regions);
+  reveal(box, ranges[0] || regions[0]);
+  return { found: true, precise: !regions.length, granularity: regions.length ? 'block' : 'text' };
+}
+
+/** Map sheet row numbers to table rows using the cell ids SheetJS emits. */
+function sheetRows(table: Element): Map<number, Element> {
+  const rows = new Map<number, Element>();
+  for (const cell of Array.from(table.querySelectorAll('td[id]'))) {
+    const match = /-[A-Z]+(\d+)$/.exec(cell.id);
+    const tr = cell.closest('tr');
+    if (match && tr && !rows.has(Number(match[1]))) rows.set(Number(match[1]), tr);
+  }
+  return rows;
+}
+
+function spreadsheetRowCells(row: Element): string[] {
+  return Array.from(row.querySelectorAll('td, th'), (cell) =>
+    Array.from(cell.childNodes, (node) =>
+      node.nodeName.toLowerCase() === 'br' ? '\n' : node.textContent || '',
+    ).join(''),
+  );
+}
+
+function locateExcel(request: SourceLocateRequest): SourceLocateResult {
+  const box = previewContent.value;
+  if (!box) return NOT_FOUND;
+  const locators = request.locators.filter((l) => l.type === 'sheet' && l.mapping === 'exact');
+  const singleCsv = previewExt === 'csv' && excelSheetNames.length === 1;
+  const targets: Element[] = [];
+  const verified: SourceLocator[] = [];
+  let missed = false;
+  for (const loc of locators) {
+    // CSV locators omit the sheet name. Only its single rendered sheet can
+    // supply that identity; workbooks and explicit names still require a match.
+    const byName = loc.sheet ? excelSheetNames.indexOf(loc.sheet) : singleCsv ? 0 : -1;
+    if (byName < 0) {
+      missed = true;
+      continue;
+    }
+    const sheetIdx = byName;
+    const table =
+      box.querySelector(`#user-content-sheet-${sheetIdx}`) ||
+      box.querySelector(`#sheet-${sheetIdx}`);
+    if (!table) {
+      missed = true;
+      continue;
+    }
+    const rows = sheetRows(table);
+    const sourceRows = [...rows]
+      .filter(
+        ([number]) =>
+          number >= (loc.row_start || 0) && number <= (loc.row_end ?? loc.row_start ?? 0),
+      )
+      .map(([number, row]) => ({ number, cells: spreadsheetRowCells(row) }));
+    const matched = matchSpreadsheetSourceRows(
+      { ...loc, sheet: excelSheetNames[sheetIdx] },
+      sourceRows,
+      singleCsv,
+      request.sourceMarkdown,
+    );
+    if (!matched.length) {
+      missed = true;
+      continue;
+    }
+    verified.push(loc);
+    // Bound the number of marks, counting only rows covered by the quote.
+    if (matched.length > 201) missed = true;
+    for (const row of matched.slice(0, 201)) {
+      const tr = rows.get(row.number);
+      if (tr && !targets.includes(tr)) targets.push(tr);
+    }
+  }
+  if (targets.length) {
+    commitMarks([], targets);
+    reveal(box, targets[0]);
+    const complete = !missed && spreadsheetScopeCovered(request, verified);
+    return {
+      found: true,
+      precise: false,
+      granularity: 'block',
+      ...(!complete ? { reason: 'partial' } : {}),
+    };
+  }
+  // Known sheet mappings must not fall back to identical text in another
+  // sheet. Historical citations without structural evidence still use text.
+  return locators.length ? NOT_FOUND : locateQuote(box, box, evidenceQuotes(request));
+}
+
+function locateEpub(request: SourceLocateRequest): SourceLocateResult {
+  const box = previewContent.value;
+  if (!box) return NOT_FOUND;
+  const locators = request.locators.filter((l) => l.type === 'section' && l.mapping === 'exact' && !l.partial && l.section);
+  if (!locators.length) return locateQuote(box, box, evidenceQuotes(request));
+  const ranges: Range[] = [], regions: Element[] = [];
+  for (const loc of locators) {
+    const section = box.querySelector(`[data-epub-section="${loc.section}"]`);
+    if (!section) return NOT_FOUND;
+    const range = loc.quote ? findQuoteRange(section, [loc.quote]) : null;
+    if (range) ranges.push(range); else regions.push(section);
+  }
+  commitMarks(ranges, regions);
+  reveal(box, ranges[0] || regions[0]);
+  return { found: true, precise: !regions.length, granularity: regions.length ? 'block' : 'text' };
+}
+
+function locateText(request: SourceLocateRequest): SourceLocateResult {
+  const box = previewContent.value;
+  const code = box?.querySelector('code') || box;
+  if (!box || !code) return NOT_FOUND;
+  // Validate stored offsets against their full quote. A manual edit or a
+  // pretty-printed JSON document must not reuse offsets from another version.
+  const locators = request.locators.filter((l) => l.type === 'text' && !l.partial && (l.end || 0) > (l.start || 0));
+  if (locators.length && previewType.value === 'text' && !shouldPrettyPrintJson(previewExt)) {
+    const ranges = locators.map((l) => rangeForOffsets(code, l.start || 0, l.end || 0));
+    if (ranges.every((r, i) => r && locators[i].quote && findInText(r.toString(), locators[i].quote!))) {
+      commitMarks(ranges as Range[], []);
+      reveal(box, ranges[0]);
+      return { found: true, precise: true };
+    }
+  }
+  return locateQuote(code, box, evidenceQuotes(request));
+}
+
+function locateMarkdown(request: SourceLocateRequest): SourceLocateResult {
+  const box = previewContent.value;
+  if (!box) return NOT_FOUND;
+  const markdown = request.sourceMarkdown ?? request.scope ?? request.quotes[0] ?? '';
+  const match = findMarkdownSourceRange(box, markdown, request.sentence);
+  if (!match) return NOT_FOUND;
+  commitMarks(match.ranges || [match.range], []);
+  reveal(box, match.range);
+  return { found: true, precise: match.exact, ...(!match.exact ? { granularity: 'block' } : {}) };
+}
+
+function locateImage(request: SourceLocateRequest): SourceLocateResult {
+  const boxes = request.locators
+    .filter((l) => l.type === 'pdf' && l.mapping === 'exact' && !l.partial && (l.page || 1) === 1 && l.bbox?.length === 4)
+    .map((l) => {
+      const [x0, y0, x1, y1] = l.bbox as number[];
+      return { left: x0, top: y0, width: x1 - x0, height: y1 - y0 };
+    });
+  imageMarks.value = boxes;
+  // Without regions the whole image is the cited source.
+  return { found: true, precise: false, granularity: 'block' };
+}
+
+function formatClock(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function locateAudio(request: SourceLocateRequest): SourceLocateResult {
+  const audio = previewContent.value as HTMLAudioElement | null;
+  const loc = request.locators.find((l) => l.type === 'time' && (l.end_ms || 0) > (l.start_ms || 0));
+  if (!audio || !loc) return NOT_FOUND;
+  // Seek only; playback stays the reader's choice.
+  const seek = () => {
+    audio.currentTime = (loc.start_ms || 0) / 1000;
+  };
+  if (audio.readyState >= 1) {
+    seek();
+  } else {
+    // A newer locate clears this, so an older citation cannot win the seek.
+    audio.addEventListener('loadedmetadata', seek, { once: true });
+    clearLocate.push(() => audio.removeEventListener('loadedmetadata', seek));
+  }
+  audioRange.value = `${formatClock(loc.start_ms || 0)} – ${formatClock(loc.end_ms || 0)}`;
+  audioQuote.value = loc.quote || '';
+  return { found: true, precise: true };
+}
+
+function applyLocate() {
+  const request = props.locate;
+  clearLocateMarks();
+  // The pdf.js viewer locates on its own and reports through @located.
+  if (!request || previewType.value === 'pdf') return;
+  if (request.unavailable) { emit('located', { ...NOT_FOUND, reason: 'unavailable' }); return; }
+  let result = NOT_FOUND;
+  try {
+    switch (previewType.value) {
+      case 'docx': result = locateDocx(request); break;
+      case 'pptx': result = locatePptx(request); break;
+      case 'excel': result = locateExcel(request); break;
+      case 'epub': result = locateEpub(request); break;
+      case 'text':
+      case 'html': result = locateText(request); break;
+      case 'markdown': result = locateMarkdown(request); break;
+      case 'image': result = locateImage(request); break;
+      case 'audio': result = locateAudio(request); break;
+    }
+  } catch (err) {
+    console.warn('Locating the citation failed:', err);
+  }
+  emit('located', result);
+}
+
+watch(
+  () => props.knowledgeBaseId,
+  (kbId) => {
+    if (!kbId?.trim() || previewType.value !== 'markdown' || !props.active || !previewContent.value) return;
+    const sourceKey = getPreviewSourceKey();
+    if (!sourceKey || loadedForId !== sourceKey) return;
+    void hydratePreviewMarkdownImages(sourceKey, markdownImageGeneration);
+  },
+);
 
 watch(
   () => [props.active, props.knowledgeId, props.sessionId, props.attachmentId, props.messageId, props.artifactIndex, props.sourceBlob, props.fileName, props.fileType],
@@ -538,6 +1164,9 @@ onUnmounted(() => {
     </div>
 
     <!-- PDF -->
+    <div v-else-if="previewType === 'pdf' && pdfData" class="preview-pdf preview-pdf--source">
+      <PdfSourceViewer :data="pdfData" :file-name="fileName" :locate="locate" @located="(r) => emit('located', r)" />
+    </div>
     <div v-else-if="previewType === 'pdf' && blobUrl" class="preview-pdf">
       <iframe ref="previewContent" tabindex="0" :title="fileName" :src="blobUrl" class="pdf-iframe" @load="onPreviewFrameLoad" />
     </div>
@@ -561,7 +1190,16 @@ onUnmounted(() => {
     <!-- Image -->
     <div v-else-if="previewType === 'image' && blobUrl" ref="previewContent" tabindex="0" :aria-label="fileName" class="preview-image">
       <div class="image-wrapper">
-        <img :src="blobUrl" :alt="fileName" @load="onImageLoad" />
+        <div class="image-frame">
+          <img :src="blobUrl" :alt="fileName" @load="onImageLoad" />
+          <div
+            v-for="(mark, i) in imageMarks"
+            :key="i"
+            class="image-locate-mark"
+            aria-hidden="true"
+            :style="{ left: `${mark.left * 100}%`, top: `${mark.top * 100}%`, width: `${mark.width * 100}%`, height: `${mark.height * 100}%` }"
+          />
+        </div>
         <div v-if="imageNaturalWidth" class="image-info">
           {{ imageNaturalWidth }} × {{ imageNaturalHeight }} px
         </div>
@@ -583,9 +1221,14 @@ onUnmounted(() => {
       <div ref="previewContent" tabindex="0" :aria-label="fileName" class="excel-container" v-html="excelHtml" />
     </div>
 
+    <!-- EPUB -->
+    <div v-else-if="previewType === 'epub' && epubHtml" ref="previewContent" tabindex="0" :aria-label="fileName" class="preview-markdown preview-epub">
+      <div class="markdown-body" v-html="epubHtml" />
+    </div>
+
     <!-- Markdown -->
     <div v-else-if="previewType === 'markdown' && markdownHtml" ref="previewContent" tabindex="0" :aria-label="fileName" class="preview-markdown">
-      <div class="markdown-body" v-html="markdownHtml" />
+      <div ref="markdownBody" class="markdown-body" v-html="markdownHtml" />
     </div>
 
     <!-- Text / Code -->
@@ -594,9 +1237,8 @@ onUnmounted(() => {
     </div>
 
     <!-- Mermaid -->
-    <div v-else-if="previewType === 'mermaid' && mermaidSvg" ref="previewContent" tabindex="0" :aria-label="fileName" class="preview-mermaid" @click="openMermaid">
-      <div class="mermaid-body" v-html="mermaidSvg" />
-    </div>
+    <MermaidFilePreview class="preview-mermaid" v-else-if="previewType === 'mermaid' && mermaidSource !== null && active"
+      :key="mermaidSource" :before-open="exitPreviewFullscreen" :source="mermaidSource" :title="fileName" @fallback="mermaidFallback" />
 
     <!-- Audio -->
     <div v-else-if="previewType === 'audio' && blobUrl" class="preview-audio">
@@ -606,6 +1248,10 @@ onUnmounted(() => {
         <audio ref="previewContent" controls :src="blobUrl" class="audio-element">
           {{ $t('preview.audioNotSupported') }}
         </audio>
+        <div v-if="audioRange" class="audio-locate">
+          <span class="audio-locate__time">{{ audioRange }}</span>
+          <p v-if="audioQuote" class="audio-locate__quote">{{ audioQuote }}</p>
+        </div>
       </div>
     </div>
 
@@ -897,23 +1543,29 @@ onUnmounted(() => {
   }
 }
 
-// ── Mermaid ──
-.preview-mermaid {
-  .preview-container();
-  display: flex;
-  justify-content: center;
-  padding: 24px 16px;
-  cursor: zoom-in;
-  .mermaid-body {
-    max-width: 100%;
-    :deep(svg) {
-      max-width: 100%;
-      height: auto;
-    }
-  }
+// ── PDF (pdf.js, source mode) ──
+.preview-pdf--source {
+  height: @preview-max-h;
+  border: 1px solid @border-color;
+  border-radius: @border-radius;
+  overflow: hidden;
 }
 
 // ── Image ──
+.image-frame {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+}
+
+.image-locate-mark {
+  position: absolute;
+  pointer-events: none;
+  border-radius: var(--app-radius-xs);
+  background: var(--app-source-highlight-soft-bg);
+  outline: 1px solid var(--app-source-highlight-border);
+}
+
 .preview-image {
   overflow: auto;
   display: flex;
@@ -998,6 +1650,24 @@ onUnmounted(() => {
     .audio-filename { font-size: var(--app-text-base); color: @text-primary; margin: 0; }
     .audio-element { width: 100%; max-width: 480px; }
   }
+  .audio-locate {
+    width: 100%;
+    max-width: 480px;
+    padding: 10px 12px;
+    border-radius: @border-radius;
+    background: var(--app-source-highlight-soft-bg);
+    color: @text-primary;
+    &__time {
+      font-size: var(--app-text-sm);
+      font-variant-numeric: tabular-nums;
+      color: @text-secondary;
+    }
+    &__quote {
+      margin: 4px 0 0;
+      font-size: var(--app-text-md);
+      line-height: 1.6;
+    }
+  }
 }
 
 // ── Video ──
@@ -1040,9 +1710,12 @@ onUnmounted(() => {
 
 :deep(.markdown-body) {
   font-size: var(--app-text-base);
-  line-height: 1.7;
+  line-height: 1.75;
   color: @text-primary;
   word-break: break-word;
+  // 正文窄栏：全屏 / 宽抽屉下限制行宽，避免中文长行难以阅读。
+  max-width: 680px;
+  margin-inline: auto;
 
   h1, h2, h3, h4, h5, h6 {
     margin-top: 20px;
@@ -1050,20 +1723,62 @@ onUnmounted(() => {
     font-weight: 600;
     line-height: 1.4;
   }
+  h1:first-child,
+  h2:first-child,
+  h3:first-child,
+  h4:first-child,
+  h5:first-child,
+  h6:first-child { margin-top: 0; }
+  // 标题层级：旧规则里 h4~h6 没有字号，会退回正文字号（14px），和 h3 的
+  // 17px 几乎看不出差别；这里补齐 24 / 20 / 18 / 16 / 15 / 14 的完整层级。
   h1 { font-size: var(--app-text-4xl); border-bottom: 1px solid @border-color; padding-bottom: 8px; }
   h2 { font-size: var(--app-text-3xl); border-bottom: 1px solid @border-color; padding-bottom: 6px; }
-  h3 { font-size: 17px; }
+  h3 { font-size: var(--app-text-2xl); }
+  h4 { font-size: var(--app-text-xl); margin-top: 16px; margin-bottom: 8px; }
+  h5 { font-size: var(--app-text-lg); margin-top: 14px; margin-bottom: 6px; }
+  h6 { font-size: var(--app-text-base); margin-top: 12px; margin-bottom: 6px; }
 
-  p { margin: 8px 0; }
+  p { margin: 10px 0; }
+  p:last-child { margin-bottom: 0; }
   blockquote {
-    margin: 12px 0;
-    padding: 8px 16px;
+    margin: 14px 0;
+    padding: 10px 16px;
     border-left: 4px solid @border-color;
     background: @bg-subtle;
     color: var(--td-text-color-secondary);
   }
-  ul, ol { padding-left: 24px; margin: 8px 0; }
-  li { margin: 4px 0; }
+  blockquote > :first-child { margin-top: 0; }
+  blockquote > :last-child { margin-bottom: 0; }
+  ul, ol { padding-left: 28px; margin: 10px 0; }
+  li { margin: 4px 0; line-height: 1.75; }
+  li > ul, li > ol { margin: 4px 0; padding-left: 24px; }
+  li > p { margin: 4px 0; }
+  ul li:has(> .task-checkbox) { list-style: none; }
+  .task-checkbox {
+    display: inline-block;
+    width: 14px;
+    height: 14px;
+    margin-right: 6px;
+    border: 1px solid @border-color;
+    border-radius: var(--app-radius-xs);
+    vertical-align: -2px;
+    position: relative;
+    &.checked {
+      background: @accent;
+      border-color: @accent;
+      &::after {
+        content: '';
+        position: absolute;
+        left: 4px;
+        top: 1px;
+        width: 4px;
+        height: 8px;
+        border: solid #fff;
+        border-width: 0 2px 2px 0;
+        transform: rotate(45deg);
+      }
+    }
+  }
 
   table {
     .preview-table(@bg-muted; var(--td-bg-color-container-hover));
@@ -1082,11 +1797,16 @@ onUnmounted(() => {
   }
   code {
     background: var(--td-bg-color-secondarycontainer);
-    padding: 2px 6px;
-    border-radius: 3px;
-    font-size: 0.9em;
+    padding: 1px 5px;
+    border-radius: var(--app-radius-xs);
+    font-size: 0.92em;
   }
   img { max-width: 100%; border-radius: var(--app-radius-xs); }
+  .markdown-mermaid-diagram {
+    display: block;
+    height: auto;
+    margin: 12px auto;
+  }
   hr { border: none; border-top: 1px solid @border-color; margin: 20px 0; }
   a { color: @accent; text-decoration: none; &:hover { color: @accent-hover; text-decoration: underline; } }
   strong { font-weight: 600; }
@@ -1243,5 +1963,46 @@ html[theme-mode="dark"] {
     color: #ffdcd7;
     background-color: #67060c;
   }
+}
+</style>
+
+<style lang="less">
+/* Citation highlights live outside the scoped block: they apply to DOM that
+   third-party renderers (docx-preview, pptx-preview, SheetJS) create. */
+::highlight(source-locate) {
+  background-color: var(--app-source-highlight-bg);
+}
+
+mark.source-locate-mark {
+  background-color: var(--app-source-highlight-bg);
+  color: inherit;
+  border-radius: var(--app-radius-xs);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.source-locate-block {
+  background-color: var(--app-source-highlight-soft-bg) !important;
+  box-shadow: inset 3px 0 var(--app-source-highlight-border);
+}
+
+/* Cell backgrounds can obscure a row's marker. Paint each cell once and
+   keep the accent on the leading edge, without boxing every table row. */
+tr.source-locate-block {
+  background-color: transparent !important;
+  box-shadow: none;
+}
+
+tr.source-locate-block > td {
+  background-color: var(--app-source-highlight-soft-bg) !important;
+}
+
+tr.source-locate-block > td:first-child {
+  box-shadow: inset 3px 0 var(--app-source-highlight-border);
+}
+
+img.source-locate-block {
+  outline: 1px solid var(--app-source-highlight-border);
+  outline-offset: 2px;
 }
 </style>

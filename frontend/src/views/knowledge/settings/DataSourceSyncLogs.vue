@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref, watch, computed, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { getSyncLogs, type SyncLog, type SyncItemError } from '@/api/datasource'
+import { getSyncLogs, type SyncLog, type SyncItemError, type SyncDeletedItem } from '@/api/datasource'
+import AssistantActionButton from '@/components/assistant/AssistantActionButton.vue'
 
 const props = defineProps<{
   dataSourceId: string
@@ -18,8 +19,9 @@ const hasMore = ref(false)
 const expandedId = ref('')
 const pageSize = 50
 const loadError = ref('')
+let requestSeq = 0
 let pollTimer: ReturnType<typeof setTimeout> | undefined
-function stopPolling() { if (pollTimer) clearTimeout(pollTimer); pollTimer = undefined }
+function stopPolling() { if (pollTimer && typeof clearTimeout === 'function') clearTimeout(pollTimer); pollTimer = undefined }
 onBeforeUnmount(stopPolling)
 const stages: Record<string, string> = { queued: '等待执行', reading: '搜索并核对微盘文件', syncing: '同步文档', parsing: '等待解析可用', finished: '处理结束' }
 const itemStates: Record<string, string> = { syncing: '正在入库', parsing: '正在解析', ready: '解析完成，可用于问答', unchanged: '未变化，已可用', failed: '失败' }
@@ -29,15 +31,25 @@ async function fetchLogs(reset = true, silent = false) {
   if (!props.dataSourceId) return
 
   stopPolling()
+  const dataSourceId = props.dataSourceId
+  const request = ++requestSeq
+  const isCurrent = () => (
+    request === requestSeq
+    && visible.value
+    && props.dataSourceId === dataSourceId
+  )
+
   if (reset && !silent) {
     loading.value = true
+    loadingMore.value = false
   } else if (!reset) {
     loadingMore.value = true
   }
 
   try {
     const offset = reset ? 0 : logs.value.length
-    const res = await getSyncLogs(props.dataSourceId, pageSize, offset)
+    const res = await getSyncLogs(dataSourceId, pageSize, offset)
+    if (!isCurrent()) return
     const items = res?.data || res || []
     const previousLatestId = logs.value[0]?.id
     if (reset && silent) {
@@ -51,19 +63,28 @@ async function fetchLogs(reset = true, silent = false) {
     if ((reset && !silent) || (silent && previousLatestId !== items[0]?.id)) expandedId.value = items[0]?.id || ''
   } catch { loadError.value = '同步记录刷新失败，请重试' }
 
+  if (!isCurrent()) return
   if (reset) {
     loading.value = false
   } else {
     loadingMore.value = false
   }
-  if (visible.value) pollTimer = setTimeout(() => fetchLogs(true, true), logs.value.some(log => log.status === 'running') ? 3000 : 15000)
+  if (visible.value && typeof setTimeout === 'function') pollTimer = setTimeout(() => fetchLogs(true, true), logs.value.some(log => log.status === 'running') ? 3000 : 15000)
 }
 
-watch(visible, (v) => {
-  if (!v) { stopPolling(); return }
+watch([visible, () => props.dataSourceId], ([v, dataSourceId], [, previousDataSourceId]) => {
+  requestSeq++
+  stopPolling()
+  loading.value = false
+  loadingMore.value = false
+  if (dataSourceId !== previousDataSourceId) {
+    logs.value = []
+    hasMore.value = false
+  }
+  if (!v) return
   expandedId.value = ''
-  fetchLogs(true)
-})
+  void fetchLogs(true)
+}, { flush: 'sync' })
 
 function toggleExpand(id: string) {
   expandedId.value = expandedId.value === id ? '' : id
@@ -155,6 +176,21 @@ const FAILED_ITEMS_CAP = 50
 
 function failedItems(log: SyncLog): SyncItemError[] {
   return (log.result?.errors || []).slice(0, FAILED_ITEMS_CAP)
+}
+
+function deletedItems(log: SyncLog): SyncDeletedItem[] {
+  return (log.result?.deleted_items || []).slice(0, FAILED_ITEMS_CAP)
+}
+
+function deletedItemsCount(log: SyncLog): number {
+  return Math.max(log.items_deleted || 0, (log.result?.deleted_items || []).length)
+}
+
+function formatDeletedItem(item: SyncDeletedItem): string {
+  const title = (item.title || '').trim()
+  const id = (item.external_id || item.source_resource_id || '').trim()
+  if (title && id && title !== id) return `${title} (${id})`
+  return title || id
 }
 
 // Render one failure sample. The backend sends a stable i18n `code` (+ params)
@@ -324,6 +360,41 @@ const groupedLogs = computed(() => {
                 </div>
                 <div v-else-if="log.error_message" class="tl-error">
                   {{ log.error_message }}
+                </div>
+                <AssistantActionButton
+                  v-if="log.status === 'failed' || log.status === 'partial' || log.items_failed > 0"
+                  :label="t('assistant.actions.diagnose')"
+                  :query="t('assistant.prompts.syncFailure', { source: props.dataSourceName || props.dataSourceId, id: props.dataSourceId, log: log.id })"
+                  :selection="{
+                    field: t('datasource.syncHistory'),
+                    text: JSON.stringify({
+                      data_source_id: props.dataSourceId,
+                      sync_log_id: log.id,
+                      status: log.status,
+                      started_at: log.started_at,
+                      items_total: log.items_total,
+                      items_failed: log.items_failed,
+                      error_message: log.error_message.slice(0, 1000),
+                      error_samples: failedItems(log).slice(0, 5).map(e => formatSyncError(e).slice(0, 300)),
+                    }, null, 2),
+                  }" />
+
+                <!-- Per-item source deletions: which documents were deleted upstream. -->
+                <div v-if="deletedItems(log).length" class="tl-deleted">
+                  <div class="tl-deleted-title">
+                    {{ t('datasource.logDetail.deletedItems') }} ({{ deletedItemsCount(log) }})
+                  </div>
+                  <div
+                    v-for="(item, i) in deletedItems(log)"
+                    :key="i"
+                    class="tl-deleted-item"
+                    :title="formatDeletedItem(item)"
+                  >
+                    {{ formatDeletedItem(item) }}
+                  </div>
+                  <div v-if="deletedItemsCount(log) > deletedItems(log).length" class="tl-deleted-more">
+                    {{ t('datasource.logDetail.deletedItemsMore', { n: (deletedItemsCount(log) - deletedItems(log).length) }) }}
+                  </div>
                 </div>
 
                 <!-- Per-item failures: which documents failed and why.
@@ -602,22 +673,29 @@ const groupedLogs = computed(() => {
   word-break: break-word;
 }
 
-/* --- Per-item failure list --- */
-.tl-failed {
+/* --- Per-item failure / deletion lists --- */
+.tl-failed,
+.tl-deleted {
   margin-top: 8px;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 
-.tl-failed-title {
+.tl-failed-title,
+.tl-deleted-title {
   font-size: var(--app-text-xs);
   font-weight: 600;
   color: var(--td-error-color);
   margin-bottom: 2px;
 }
 
-.tl-failed-item {
+.tl-deleted-title {
+  color: var(--td-warning-color);
+}
+
+.tl-failed-item,
+.tl-deleted-item {
   font-size: var(--app-text-xs);
   line-height: 1.5;
   color: var(--td-text-color-secondary);
@@ -629,7 +707,12 @@ const groupedLogs = computed(() => {
   white-space: nowrap;
 }
 
-.tl-failed-more {
+.tl-deleted-item {
+  border-left-color: var(--td-warning-color-3);
+}
+
+.tl-failed-more,
+.tl-deleted-more {
   font-size: var(--app-text-xs);
   color: var(--td-text-color-placeholder);
   padding: 2px 8px;

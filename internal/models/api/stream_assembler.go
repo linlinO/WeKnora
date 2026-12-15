@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -41,6 +42,7 @@ type StreamAssembler struct {
 	ctx              context.Context
 	model            string
 	toolCallMap      map[int]*types.LLMToolCall
+	toolArguments    map[int]*strings.Builder
 	lastFunctionName map[int]string
 	nameNotified     map[int]bool
 	fieldExtractors  map[int]*JSONFieldExtractor
@@ -279,6 +281,19 @@ func (a *StreamAssembler) End(ch chan<- types.StreamResponse) {
 	})
 }
 
+// EndAtEOF closes a stream whose body simply ran out. A vendor that finished
+// the message has reported a finish reason by then; without one the
+// connection was most likely cut by a proxy or load balancer, and the answer
+// is marked incomplete, as the Anthropic loop already does, instead of reaching
+// the caller as a clean stop.
+func (a *StreamAssembler) EndAtEOF(ch chan<- types.StreamResponse) {
+	if a.LastFinishReason == "" {
+		logger.Warnf(a.ctx, "Stream ended without a finish reason; marking the response incomplete")
+		a.LastFinishReason = types.FinishReasonIncomplete
+	}
+	a.End(ch)
+}
+
 // Fail emits the error chunk for a broken stream.
 func (a *StreamAssembler) Fail(ch chan<- types.StreamResponse, err error) {
 	logger.Errorf(a.ctx, "Stream read error: %v (tool_calls_assembled=%d)", err, len(a.toolCallMap))
@@ -339,7 +354,19 @@ func (a *StreamAssembler) processToolCalls(ch chan<- types.StreamResponse, delta
 
 		argsUpdated := false
 		if tc.Arguments != "" {
-			entry.Function.Arguments += tc.Arguments
+			if a.toolArguments == nil {
+				a.toolArguments = make(map[int]*strings.Builder)
+			}
+			args := a.toolArguments[index]
+			if args == nil {
+				args = &strings.Builder{}
+				args.WriteString(entry.Function.Arguments)
+				a.toolArguments[index] = args
+			}
+			args.WriteString(tc.Arguments)
+			// String exposes an immutable snapshot without copying the whole
+			// accumulated argument on every small provider delta.
+			entry.Function.Arguments = args.String()
 			argsUpdated = true
 		}
 
@@ -416,6 +443,7 @@ func TruncateForDebug(s string, maxRunes int) string {
 // ReplaceToolCalls swaps the assembled tool calls for a protocol's own final
 // view (for example, one that drops calls the stream never closed).
 func (a *StreamAssembler) ReplaceToolCalls(calls []types.LLMToolCall) {
+	a.toolArguments = nil
 	a.toolCallMap = make(map[int]*types.LLMToolCall, len(calls))
 	for i := range calls {
 		call := calls[i]

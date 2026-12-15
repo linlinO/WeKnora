@@ -44,7 +44,9 @@ func (r *tenantMemberRepository) Create(ctx context.Context, member *types.Tenan
 		member.Status = types.TenantMemberStatusActive
 	}
 	if member.JoinedAt.IsZero() {
-		member.JoinedAt = time.Now()
+		member.JoinedAt = time.Now().UTC()
+	} else {
+		member.JoinedAt = member.JoinedAt.UTC()
 	}
 	return r.db.WithContext(ctx).Create(member).Error
 }
@@ -109,7 +111,9 @@ func (r *tenantMemberRepository) CountFilteredByTenant(
 		like := "%" + escapeLikePattern(search) + "%"
 		err = q.
 			Joins(`INNER JOIN users ON users.id = tenant_members.user_id AND users.deleted_at IS NULL`).
-			Where(`(LOWER(users.email) LIKE LOWER(?) OR LOWER(users.username) LIKE LOWER(?))`, like, like).
+			Where(
+				`(LOWER(users.email) LIKE LOWER(?) ESCAPE ? OR LOWER(users.username) LIKE LOWER(?) ESCAPE ?)`,
+				like, likeEscapeChar, like, likeEscapeChar).
 			Count(&total).Error
 	}
 	return total, err
@@ -134,7 +138,9 @@ func (r *tenantMemberRepository) ListPagedByTenant(
 		like := "%" + escapeLikePattern(search) + "%"
 		err = q.
 			Joins(`INNER JOIN users ON users.id = tenant_members.user_id AND users.deleted_at IS NULL`).
-			Where(`(LOWER(users.email) LIKE LOWER(?) OR LOWER(users.username) LIKE LOWER(?))`, like, like).
+			Where(
+				`(LOWER(users.email) LIKE LOWER(?) ESCAPE ? OR LOWER(users.username) LIKE LOWER(?) ESCAPE ?)`,
+				like, likeEscapeChar, like, likeEscapeChar).
 			Find(&members).Error
 	}
 	if err != nil {
@@ -150,7 +156,7 @@ func (r *tenantMemberRepository) UpdateRole(ctx context.Context, userID string, 
 		Where("user_id = ? AND tenant_id = ?", userID, tenantID).
 		Updates(map[string]any{
 			"role":       role,
-			"updated_at": time.Now(),
+			"updated_at": time.Now().UTC(),
 		})
 	if res.Error != nil {
 		return res.Error
@@ -223,7 +229,7 @@ func (r *tenantMemberRepository) DemoteOwnerAtomically(
 			Where("user_id = ? AND tenant_id = ?", userID, tenantID).
 			Updates(map[string]any{
 				"role":       newRole,
-				"updated_at": time.Now(),
+				"updated_at": time.Now().UTC(),
 			})
 		if res.Error != nil {
 			return res.Error

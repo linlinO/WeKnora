@@ -44,7 +44,7 @@ func TestIMMemoryPrivateCommandsAndClearChallengeAreScoped(t *testing.T) {
 	s := &Service{memoryService: m}
 	a := &memoryReply{}
 	msg := &IncomingMessage{Platform: PlatformWeCom, UserID: "alice", MessageID: "one", ChatType: ChatTypeDirect, Content: "记住：偏好：回答先给结论"}
-	ctx := withIMIdentity(context.Background(), 1, "bot", msg)
+	ctx := withIMIdentity(context.Background(), &IMChannel{TenantID: 1, ID: "bot"}, msg)
 	handled, err := s.handleMemoryMessage(ctx, msg, a)
 	require.NoError(t, err)
 	require.True(t, handled)
@@ -61,7 +61,7 @@ func TestIMMemoryPrivateCommandsAndClearChallengeAreScoped(t *testing.T) {
 	_, err = s.handleMemoryMessage(ctx, msg, a)
 	require.NoError(t, err)
 	code := strings.Split(strings.Split(a.text, "确认清空记忆 ")[1], "\n")[0]
-	bob := withIMIdentity(context.Background(), 1, "bot", &IncomingMessage{Platform: PlatformWeCom, UserID: "bob", ChatType: ChatTypeDirect})
+	bob := withIMIdentity(context.Background(), &IMChannel{TenantID: 1, ID: "bot"}, &IncomingMessage{Platform: PlatformWeCom, UserID: "bob", ChatType: ChatTypeDirect})
 	msg.Content = "确认清空记忆 " + code
 	_, err = s.handleMemoryMessage(bob, msg, a)
 	require.NoError(t, err)

@@ -24,6 +24,11 @@ type SessionService interface {
 	GetSessionByID(ctx context.Context, tenantID uint64, id string) (*types.Session, error)
 	// SetSessionOwnerID assigns sessions.user_id for the given session row.
 	SetSessionOwnerID(ctx context.Context, tenantID uint64, sessionID, ownerID string) error
+	// ListEmbedVisitorSessions returns sessions strictly owned by a host-bound
+	// embed visitor in a single embed channel, newest first.
+	ListEmbedVisitorSessions(
+		ctx context.Context, tenantID uint64, ownerID, channelDescription string, limit int,
+	) ([]*types.EmbedVisitorSessionItem, error)
 	// GetSessionsByTenant gets all sessions of a tenant
 	GetSessionsByTenant(ctx context.Context) ([]*types.Session, error)
 	// GetPagedSessionsByTenant gets paged sessions of a tenant
@@ -64,7 +69,15 @@ type SessionService interface {
 	// SearchKnowledge performs knowledge-based search, without summarization
 	// knowledgeBaseIDs: list of knowledge base IDs to search (supports multi-KB)
 	// knowledgeIDs: list of specific knowledge (file) IDs to search
-	SearchKnowledge(ctx context.Context, knowledgeBaseIDs []string, knowledgeIDs []string, tagScopes []types.TagScope, query string) ([]*types.SearchResult, error)
+	// opts: caller overrides of the tenant retrieval config; nil keeps it
+	SearchKnowledge(
+		ctx context.Context,
+		knowledgeBaseIDs []string,
+		knowledgeIDs []string,
+		tagScopes []types.TagScope,
+		query string,
+		opts *types.KnowledgeSearchOptions,
+	) (*types.RetrievalResult, error)
 	// AgentQA performs agent-based question answering with conversation history and streaming support.
 	AgentQA(ctx context.Context, req *types.QARequest, eventBus *event.EventBus) error
 }
@@ -92,6 +105,11 @@ type SessionRepository interface {
 	Update(ctx context.Context, session *types.Session, userID string) (int64, error)
 	// SetOwnerID assigns sessions.user_id for a tenant-scoped row.
 	SetOwnerID(ctx context.Context, tenantID uint64, id, ownerID string) (int64, error)
+	// ListByExactOwnerAndDescription returns normal sessions strictly matching
+	// tenant_id, non-empty user_id, and description, newest first.
+	ListByExactOwnerAndDescription(
+		ctx context.Context, tenantID uint64, ownerID, description string, limit int,
+	) ([]*types.EmbedVisitorSessionItem, error)
 	// UpdateLastRequestState persists the most recent input-bar state for a
 	// session (agent, model, KB scope, etc.) so the chat UI can restore it
 	// when the session is reopened. Scope rules match Update.

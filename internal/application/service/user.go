@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,12 @@ import (
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
 )
+
+// BootstrapSystemAdminEmailEnv names the environment variable identifying the
+// initial system administrator email. When set and no system administrators
+// exist yet, a matching account is promoted at sign-up (or on startup if the
+// account was created before the variable was configured).
+const BootstrapSystemAdminEmailEnv = "WEKNORA_BOOTSTRAP_SYSTEM_ADMIN_EMAIL"
 
 var (
 	jwtSecretOnce sync.Once
@@ -104,6 +111,7 @@ type userService struct {
 	memberService    interfaces.TenantMemberService
 	config           *config.Config
 	systemSettingSvc interfaces.SystemSettingService
+	sandboxReleaser  SandboxOwnerReleaser
 }
 
 // NewUserService creates a new user service instance
@@ -196,6 +204,10 @@ func (s *userService) Register(ctx context.Context, req *types.RegisterRequest) 
 		user.TenantID = createdTenant.ID
 	}
 
+	if shouldPromoteBootstrapSystemAdmin(ctx, s.userRepo, req.Email) {
+		user.IsSystemAdmin = true
+	}
+
 	err = s.userRepo.CreateUser(ctx, user)
 	if err != nil {
 		logger.Errorf(ctx, "Failed to create user: %v", err)
@@ -221,8 +233,44 @@ func (s *userService) Register(ctx context.Context, req *types.RegisterRequest) 
 		}
 	}
 
+	if user.IsSystemAdmin {
+		logger.Infof(ctx,
+			"[bootstrap] promoted user %s (%s) to system admin via %s on registration",
+			user.ID, secutils.SanitizeForLog(user.Email), BootstrapSystemAdminEmailEnv,
+		)
+	}
+
 	logger.Info(ctx, "User registered successfully")
 	return user, nil
+}
+
+// shouldPromoteBootstrapSystemAdmin reports whether a newly registering email
+// matches BootstrapSystemAdminEmailEnv while no system admins exist yet.
+// Errors fail closed and only log a warning so registration itself is never
+// blocked by a best-effort bootstrap check.
+func shouldPromoteBootstrapSystemAdmin(
+	ctx context.Context, userRepo interfaces.UserRepository, email string,
+) bool {
+	bootstrapEmail := strings.TrimSpace(os.Getenv(BootstrapSystemAdminEmailEnv))
+	if bootstrapEmail == "" || !strings.EqualFold(strings.TrimSpace(email), bootstrapEmail) {
+		return false
+	}
+	_, total, err := userRepo.ListSystemAdmins(ctx, 0, 1)
+	if err != nil {
+		logger.Warnf(ctx,
+			"[bootstrap] %s=%s: cannot verify existing system admins, skipping promotion: %v",
+			BootstrapSystemAdminEmailEnv, secutils.SanitizeForLog(bootstrapEmail), err,
+		)
+		return false
+	}
+	if total > 0 {
+		logger.Infof(ctx,
+			"[bootstrap] %s=%s: %d system admin(s) already exist; not promoting on registration",
+			BootstrapSystemAdminEmailEnv, secutils.SanitizeForLog(bootstrapEmail), total,
+		)
+		return false
+	}
+	return true
 }
 
 // Login authenticates a user and returns tokens
@@ -446,10 +494,18 @@ func (s *userService) GetOIDCAuthorizationURL(ctx context.Context, redirectURI s
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate state: %w", err)
 	}
+	var codeVerifier string
+	if cfg.PKCEEnabled {
+		codeVerifier, err = generateRandomString(32)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate PKCE verifier: %w", err)
+		}
+	}
 
 	state, err := secutils.SignOIDCState(&secutils.OIDCStatePayload{
 		Nonce:       nonce,
 		RedirectURI: strings.TrimSpace(redirectURI),
+		PKCEEnabled: cfg.PKCEEnabled,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode OIDC state: %w", err)
@@ -461,6 +517,11 @@ func (s *userService) GetOIDCAuthorizationURL(ctx context.Context, redirectURI s
 	query.Set("redirect_uri", redirectURI)
 	query.Set("scope", strings.Join(cfg.Scopes, " "))
 	query.Set("state", state)
+	if cfg.PKCEEnabled {
+		challenge := sha256.Sum256([]byte(codeVerifier))
+		query.Set("code_challenge", base64.RawURLEncoding.EncodeToString(challenge[:]))
+		query.Set("code_challenge_method", "S256")
+	}
 
 	authURL := cfg.AuthorizationEndpoint
 	if strings.Contains(authURL, "?") {
@@ -475,6 +536,7 @@ func (s *userService) GetOIDCAuthorizationURL(ctx context.Context, redirectURI s
 		AuthorizationURL:    authURL,
 		State:               state,
 		Nonce:               nonce,
+		PKCEVerifier:        codeVerifier,
 	}, nil
 }
 
@@ -486,6 +548,7 @@ func (s *userService) LoginWithOIDC(
 	ctx context.Context,
 	code, redirectURI string,
 	provisioning types.TenantProvisioningMode,
+	codeVerifier string,
 ) (*types.OIDCCallbackResponse, error) {
 	if strings.TrimSpace(code) == "" {
 		return nil, errors.New("code is required")
@@ -499,7 +562,7 @@ func (s *userService) LoginWithOIDC(
 		return nil, err
 	}
 
-	tokenResp, err := s.exchangeOIDCCode(ctx, cfg, code, redirectURI)
+	tokenResp, err := s.exchangeOIDCCode(ctx, cfg, code, redirectURI, codeVerifier)
 	if err != nil {
 		return nil, err
 	}
@@ -594,6 +657,37 @@ func (s *userService) UpdateUser(ctx context.Context, user *types.User) error {
 	return s.userRepo.UpdateUser(ctx, user)
 }
 
+// Account-status errors share repository identity for errors.Is at the HTTP boundary.
+var (
+	ErrCannotDisableSelf      = apprepo.ErrCannotDisableSelf
+	ErrCannotDisableLastAdmin = apprepo.ErrCannotDisableLastAdmin
+	ErrUserNotFound           = apprepo.ErrUserNotFound
+)
+
+// SetUserActive changes status and revokes sessions atomically with the
+// repository's self-disable and last-active-admin guards.
+func (s *userService) SetUserActive(ctx context.Context, userID, actorID string, active bool) (*types.User, error) {
+	return s.userRepo.SetUserActive(ctx, userID, actorID, active)
+}
+
+// ListAllUsers lists every platform user newest-first for the system-admin
+// user-management UI, optionally filtered by username or email. It fetches
+// limit+1 rows to derive has_more without a separate COUNT. Role gating is the
+// handler's responsibility.
+func (s *userService) ListAllUsers(
+	ctx context.Context, query string, offset, limit int,
+) ([]*types.User, bool, error) {
+	rows, err := s.userRepo.ListUsers(ctx, strings.TrimSpace(query), offset, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+	return rows, hasMore, nil
+}
+
 // ListSystemAdmins lists users with IsSystemAdmin=true. Thin pass-through
 // to the repository; the handler enforces SystemAdmin gating, so the
 // service does not duplicate the role check here.
@@ -653,6 +747,31 @@ func (s *userService) UpdateUserPreferences(
 			merged.LastActiveTenantID = &v
 		}
 	}
+	if patch.Gallery != nil {
+		// Whole-object replace per key: the gallery sends its complete
+		// current state (mode + full status map) on every change, so there
+		// is no meaningful partial-merge within the block. Values are
+		// clamped so a stray client cannot bloat the column or poison the
+		// mode.
+		g := merged.Gallery
+		if g == nil {
+			g = &types.GalleryUserPrefs{}
+		}
+		if patch.Gallery.Mode == types.GalleryModeAll || patch.Gallery.Mode == types.GalleryModeCustom {
+			g.Mode = patch.Gallery.Mode
+		}
+		if patch.Gallery.Status != nil {
+			status := make(map[string]string, len(patch.Gallery.Status))
+			for id, v := range patch.Gallery.Status {
+				if (v == types.GalleryStatusOn || v == types.GalleryStatusOff) &&
+					len(id) <= 128 && len(status) < 200 {
+					status[id] = v
+				}
+			}
+			g.Status = status
+		}
+		merged.Gallery = g
+	}
 
 	user.Preferences = merged
 	user.UpdatedAt = time.Now()
@@ -662,9 +781,44 @@ func (s *userService) UpdateUserPreferences(
 	return merged, nil
 }
 
-// DeleteUser deletes a user
+// SandboxOwnerReleaser frees a deleted account's user machines.
+type SandboxOwnerReleaser interface {
+	ReleaseOwnerAssignments(ctx context.Context, ownerID string) error
+	ReclaimOwner(ctx context.Context, ownerID string)
+}
+
+// WithSandboxReleaser wires user-machine release into DeleteUser.
+func (s *userService) WithSandboxReleaser(r SandboxOwnerReleaser) { s.sandboxReleaser = r }
+
+// DeleteUser deletes a user. When a releaser is wired onto the allocation
+// repository, one transaction locks the user, retires every session, and
+// soft-deletes the row. A repository without that method (in-memory doubles)
+// still releases assignments, then deletes, then reclaims. Reclaim after the
+// row is gone is best-effort.
 func (s *userService) DeleteUser(ctx context.Context, id string) error {
-	return s.userRepo.DeleteUser(ctx, id)
+	if s.sandboxReleaser != nil {
+		if retiring, ok := s.userRepo.(interface {
+			DeleteUserRetiringSessions(context.Context, string, time.Time) error
+		}); ok {
+			if err := retiring.DeleteUserRetiringSessions(ctx, id, time.Now()); err != nil {
+				return fmt.Errorf("release user sandboxes: %w", err)
+			}
+			bg := context.WithoutCancel(ctx)
+			go s.sandboxReleaser.ReclaimOwner(bg, id)
+			return nil
+		}
+		if err := s.sandboxReleaser.ReleaseOwnerAssignments(ctx, id); err != nil {
+			return fmt.Errorf("release user sandboxes: %w", err)
+		}
+	}
+	if err := s.userRepo.DeleteUser(ctx, id); err != nil {
+		return err
+	}
+	if s.sandboxReleaser != nil {
+		bg := context.WithoutCancel(ctx)
+		go s.sandboxReleaser.ReclaimOwner(bg, id)
+	}
+	return nil
 }
 
 // ChangePassword changes user password after verifying the current
@@ -1083,14 +1237,15 @@ func (s *userService) generateTokensForTenant(
 	}
 
 	// Store tokens in database
+	now := time.Now().UTC()
 	accessTokenRecord := &types.AuthToken{
 		ID:        uuid.New().String(),
 		UserID:    user.ID,
 		Token:     accessToken,
 		TokenType: "access_token",
-		ExpiresAt: time.Now().Add(24 * time.Hour),
-		CreatedAt: time.Now(),
-		UpdatedAt: time.Now(),
+		ExpiresAt: now.Add(24 * time.Hour),
+		CreatedAt: now,
+		UpdatedAt: now,
 	}
 
 	refreshTokenRecord := &types.AuthToken{
@@ -1098,13 +1253,21 @@ func (s *userService) generateTokensForTenant(
 		UserID:    user.ID,
 		Token:     refreshToken,
 		TokenType: "refresh_token",
-		ExpiresAt: time.Now().Add(7 * 24 * time.Hour),
-		CreatedAt: time.Now(),
-		UpdatedAt: time.Now(),
+		ExpiresAt: now.Add(7 * 24 * time.Hour),
+		CreatedAt: now,
+		UpdatedAt: now,
 	}
 
-	_ = s.tokenRepo.CreateToken(ctx, accessTokenRecord)
-	_ = s.tokenRepo.CreateToken(ctx, refreshTokenRecord)
+	// Persist before returning the pair: a signed token the database has no row
+	// for is rejected by ValidateToken / RefreshToken on the very next request,
+	// so swallowing a write error turns a transient database failure into a
+	// login that looks successful and then loses the session immediately.
+	if err := s.tokenRepo.CreateToken(ctx, accessTokenRecord); err != nil {
+		return "", "", fmt.Errorf("persist access token: %w", err)
+	}
+	if err := s.tokenRepo.CreateToken(ctx, refreshTokenRecord); err != nil {
+		return "", "", fmt.Errorf("persist refresh token: %w", err)
+	}
 
 	return accessToken, refreshToken, nil
 }
@@ -1248,9 +1411,14 @@ func (s *userService) ValidateToken(ctx context.Context, tokenString string) (*t
 		return nil, 0, errors.New("terminal ticket cannot be used as access token")
 	}
 
-	// Check if token is revoked
+	// Check if token is revoked. A failed lookup is an infrastructure error and
+	// is reported as such: collapsing it into "token is revoked" claims a
+	// revocation that never happened and sends operators down the wrong path.
 	tokenRecord, err := s.tokenRepo.GetTokenByValue(ctx, tokenString)
-	if err != nil || tokenRecord == nil || tokenRecord.IsRevoked {
+	if err != nil {
+		return nil, 0, fmt.Errorf("look up token: %w", err)
+	}
+	if tokenRecord == nil || tokenRecord.IsRevoked {
 		return nil, 0, errors.New("token is revoked")
 	}
 	if tokenRecord.TokenType == "refresh_token" {
@@ -1260,6 +1428,13 @@ func (s *userService) ValidateToken(ctx context.Context, tokenString string) (*t
 	user, err := s.userRepo.GetUserByID(ctx, userID)
 	if err != nil {
 		return nil, 0, err
+	}
+
+	// Defence in depth: a token minted before the account was disabled must
+	// stop working even if revocation missed it. Login also rejects disabled
+	// accounts, but long-lived access tokens are checked here per request.
+	if !user.IsActive {
+		return nil, 0, errors.New("account is disabled")
 	}
 
 	// Extract active tenant from the JWT. Anything missing or unparseable
@@ -1400,9 +1575,13 @@ func (s *userService) RefreshToken(
 		return "", "", errors.New("invalid user ID in token")
 	}
 
-	// Check if token is revoked
+	// Check if token is revoked. See ValidateToken: a lookup failure must not be
+	// reported as a revocation.
 	tokenRecord, err := s.tokenRepo.GetTokenByValue(ctx, refreshTokenString)
-	if err != nil || tokenRecord == nil || tokenRecord.IsRevoked {
+	if err != nil {
+		return "", "", fmt.Errorf("look up refresh token: %w", err)
+	}
+	if tokenRecord == nil || tokenRecord.IsRevoked {
 		return "", "", errors.New("refresh token is revoked")
 	}
 	if tokenRecord.TokenType != "refresh_token" {
@@ -1443,7 +1622,7 @@ func (s *userService) RevokeToken(ctx context.Context, tokenString string) error
 	}
 
 	tokenRecord.IsRevoked = true
-	tokenRecord.UpdatedAt = time.Now()
+	tokenRecord.UpdatedAt = time.Now().UTC()
 
 	return s.tokenRepo.UpdateToken(ctx, tokenRecord)
 }
@@ -1595,7 +1774,9 @@ func (s *userService) applyOIDCDiscoveryDocument(ctx context.Context, cfg *confi
 	return nil
 }
 
-func (s *userService) exchangeOIDCCode(ctx context.Context, cfg *config.OIDCAuthConfig, code, redirectURI string) (*oidcTokenResponse, error) {
+func (s *userService) exchangeOIDCCode(
+	ctx context.Context, cfg *config.OIDCAuthConfig, code, redirectURI, codeVerifier string,
+) (*oidcTokenResponse, error) {
 	if err := validateOIDCEndpoint("token", cfg.TokenEndpoint, true); err != nil {
 		return nil, err
 	}
@@ -1606,6 +1787,12 @@ func (s *userService) exchangeOIDCCode(ctx context.Context, cfg *config.OIDCAuth
 	form.Set("redirect_uri", redirectURI)
 	form.Set("client_id", cfg.ClientID)
 	form.Set("client_secret", cfg.ClientSecret)
+	if cfg.PKCEEnabled {
+		if codeVerifier == "" {
+			return nil, errors.New("OIDC PKCE verifier is required")
+		}
+		form.Set("code_verifier", codeVerifier)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {

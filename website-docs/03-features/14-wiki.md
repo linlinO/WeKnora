@@ -18,20 +18,82 @@ Wiki 将知识库资料整理为相互链接的 Markdown 页面。文档入库�
 
 Wiki 生成会增加模型调用，用量取决于文档规模和抽取密度。可在知识库 Wiki 配置中选择 `focused`、`standard` 或 `exhaustive`，详细说明见[抽取粒度](#抽取粒度)。
 
+如果只需要保留手工维护的 Wiki 页面，可以在 Wiki 设置中关闭「自动生成 Wiki 页面」。该设置默认开启，关闭后仍可浏览、搜索、编辑、回滚页面，也可以通过 Wiki API 或 Agent 工具手工创建和维护页面；新文档以及复制或移动到该知识库的文档不会自动调用 LLM 生成或更新 Wiki 页面。关闭前已经排队的自动 Wiki 任务会被清理，避免继续修改手工页面。
+
+## 新增资料入库与修订 Wiki 页面 {#ingest-or-edit}
+
+需要长期保存的新报告、笔记、研究总结或网页，应先作为源文档加入知识库。文档处理管道负责分块、建立已启用的检索索引；知识库开启 Wiki 索引时，还会生成或更新带来源引用的 Wiki 页面及页面间链接。
+
+使用助手时，按内容选择入口：
+
+| 任务 | 入口 |
+| --- | --- |
+| 保存新的文本或 Markdown 内容 | `knowledge.create_manual`，传入完整正文和 `status: publish` |
+| 导入用户提供的网页或文件 URL | `knowledge.create_from_url` |
+| 修订、合并已存在的 Wiki 页面 | 先读取页面，再使用 `wiki_write_page` 整页更新或 `wiki_replace_text` 局部替换 |
+
+手工文档省略 `status` 时默认为 `draft`，只保存草稿，不启动索引。发布和 URL 导入都是异步处理，通过 `knowledge.get_parse_progress` 查看进度。
+
+直接写 Wiki 页面仍可维护链接、出现在 Wiki 图谱中并被 Wiki 搜索命中；但不会创建源文档、分块或文档检索索引，不能替代入库。
+
+## 浏览 Wiki 图谱 {#wiki-graph}
+
 <Screenshot
-  src="/screenshots/wiki-graph.png"
+  src="/screenshots/wiki-graph-groups.png"
   caption="Wiki 图谱视图：条目之间的链接关系"
-  hint="展示图谱概览模式，节点按页面类型着色，可点击跳转到具体页面。" />
+  hint="展示新图谱布局、主题说明及分组聚焦状态，可点击节点打开条目。" />
+
+图谱按页面关联组织分组布局，并展示概括组内内容的主题说明。节点与标题会避让重叠，便于从整体关系找到感兴趣的内容。
+
+- 点击分组主题可聚焦这组页面，使用分组菜单切换其他组，通过「返回全图」或 Esc 退出聚焦。
+- 可隐藏无关联页面，也可继续通过搜索与页面类型筛选定位条目。
+- 点击节点阅读页面，沿连线查看关联；页面与来源文档的摘要页建立连接，便于追溯资料。
+
+此图展示 Wiki 页面之间的链接关系，与知识库设置中抽取实体和关系的知识图谱不同。
 
 ## 编辑和回滚页面
 
 在 Wiki 页面中编辑正文后，可查看版本历史并比较改动。历史记录区分自动生成、智能体、人工编辑和回滚来源。回滚会以所选历史内容创建新版本，版本号继续递增。
 
-系统优先清理自动生成的旧版本：达到 50 个历史版本后清理可裁剪快照，达到 200 个时按硬上限清理全部来源。需要长期保存的内容应另行归档。
+系统优先清理自动生成的旧版本：达到 50 个历史版本后清理可裁剪快照，达到 200 个时按硬上限清理全部来源。需要长期保存的内容应另行归档。升级前写入的版本或已被清理的版本没有快照：选中这类版本时历史面板显示提示而不是差异；对比基线缺失时直接展示所选版本的全文。其他版本的比较和回滚不受影响。
 
 ## 查看变更与生成状态
 
-页面创建、更新、删除和批量生成的操作记录统一显示在「知识库 → 设置 → 活动」。文档处理期间可查看索引状态；服务重启后，系统会恢复持久化的待处理 Wiki 任务。接口兼容与恢复机制见参考部分。
+页面创建、更新、删除和批量生成的操作记录统一显示在「知识库 → 设置 → 活动」。文档处理期间可查看索引状态；服务重启后，系统会恢复持久化的待处理 Wiki 任务。删除知识库时，其 Wiki 页面、目录、问题和版本历史一并清理。接口兼容与恢复机制见参考部分。
+
+## 恢复失败的 Wiki 构建
+
+在 Wiki 页签打开「文档 Wiki 构建结果」，可以分别查看原文入库状态和 Wiki 状态。即使 Wiki 只完成了一部分，已入库的原文仍可检索。列表显示已完成页数、文档和页面重试次数、更新时间、模型调用次数，以及供应商上报的 Token 总量。没有用量数据时显示「—」。共享页面的请求会计入各参与文档，知识库索引刷新单独执行，文档数字不能直接相加计费。
+
+<Screenshot
+  src="/screenshots/wiki-recovery.png"
+  caption="文档 Wiki 构建结果与失败恢复（演示数据）"
+  hint="查看已完成页数、调用次数和失败原因，选择需要恢复的文档。" />
+
+1. 筛选「部分完成」或「Wiki 构建失败」，展开失败详情。若所有页面都已写入，仍可能有发布或索引任务尚未交接。
+2. 根据原因修复模型配置、等待限流解除，或检查冲突页面和表格。
+3. 点击「重试 Wiki」或批量重试选中文档。恢复会检查原文分块、索引和文档代次。重复提交同一请求会复用当前待办。
+4. 刷新查看结果。已有计划的文档只处理未完成的页面和收尾工作。没有计划的旧归档需重新提取。手动恢复会重新分配重试次数，同一份结果的模型用量继续累计。
+
+关闭自动生成时，系统会保留已开始处理或已手动恢复的待办进度。重新开启后，在「文档 Wiki 构建结果」中手动重试即可继续。尚未开始的普通待办会被清理。
+
+### 自动重试范围
+
+- 每份待办最多执行三轮，包含首次。任务重新投递、服务重启和后台巡检都沿用已记录的次数。
+- 单页版本冲突最多尝试三次。改写丢失表格行或未通过内容检查时，在页面额度内最多纠正一次。仍失败就保留原页。
+- 单次模型请求遇到临时错误最多尝试三次，退避时间为两秒、四秒。遇到 401 或鉴权类 403 时，本批次停止发起新的模型请求。已开始的并发请求仍可完成。表示限流的 403 仍按临时错误处理。长页续写仍可能产生额外请求。
+- 页面锁繁忙时先等待最多十秒，单纯等待不扣页面次数。最多延后十八次，之后需要手动恢复。
+- 保存计划失败时复用同一份输出，最多写库三次。单份文档保存计划或归档失败时，同批其他文档可以独立完成。页面提交与回执同事务，收尾入队失败时无需再次生成已完成页面。索引简介按变更尝试刷新一次，清理队列失败不会再次调用模型。如果进程在预留索引刷新后中断，简介可能要等下一次内容变更才会更新。
+
+### 恢复接口
+
+- `GET /api/v1/knowledgebase/{kb_id}/wiki/documents?status=partial&page=1&page_size=20` 分页查看结果。用 `failed` 筛选失败，省略状态查看全部，每页最多 100 份。
+- `POST /api/v1/knowledgebase/{kb_id}/wiki/retry` 接收 `{"knowledge_ids":["document-id"]}`，一次可提交 1 至 100 份文档，返回新入队数量 `requeued`。需要 Wiki 写权限并开启自动生成。调度失败时待办仍会保留，可再次提交以触发调度。
+- `GET /api/v1/knowledgebase/{kb_id}/wiki/pages?source_ref=document-id` 分页查看关联页面。
+
+### 升级注意事项
+
+升级时先停止旧 Wiki worker，应用 PostgreSQL 139–142 或 SQLite 54–55 迁移，再启动新版本。PostgreSQL 的待办去重键已改为文本，重启连接池可避免沿用旧类型的预编译查询。回滚前先处理长度超过 128 的队列键，并备份尚未恢复的计划。降级会移除进度和用量记录。
 
 ## 版本与运行参考
 
@@ -90,8 +152,16 @@ Wiki 曾经维护一份独立的操作日志（`wiki_log_entries` 表 + `GET /wi
 `internal/container/recover_pending_wiki_tasks.go` 在服务启动时闭合 Lite 模式（进程内 `SyncTaskExecutor`）或 Redis 入队中断留下的缺口：
 
 1. 扫描持久化的 `task_pending_ops` 表中 `scope = knowledge_base` 且 `task_type ∈ {wiki:ingest, wiki:finalize}` 的待处理组合；
-2. 清理已删除 KB 的残留行（fail-closed）；
+2. 清理已删除 KB 或所属租户已被删除的残留行（fail-closed）；
 3. 对每个活跃 KB 重新入队触发任务：`wiki:ingest` 不带 TaskID（允许多批并发），`wiki:finalize` 使用 `"wiki-finalize-" + KB_ID` 去重（同一 KB 只保留一个 finalize）。重复入队无害——ingest 认领互不相交的行，finalize 在 lane 内合并。
+
+运行期间的其他保护：
+
+- **租户已删除**：ingest / finalize 任务在调用模型前检查租户是否存活，租户已删除则丢弃该知识库的队列，不再产生模型请求；
+- **Wiki 无法运行**：触发时发现知识库已关闭 Wiki、没有合成模型或模型已被删除，会清空尚未认领的 ingest 操作并释放对应文档，文档不会一直停在「索引中」；
+- **触发任务丢失**：只有持久化操作、没有触发任务的知识库由后台巡检重新触发，每个知识库每个巡检阈值周期最多一次；
+- **瞬时错误重试**：模型调用遇到 408/429/5xx、超时、连接重置，或带有限流字样（如「调用频率超限」、`rate limit`）的 403 时按指数退避重试；鉴权类 403 不重试；
+- **失败次数优先级**：认领待处理文档时优先处理失败次数少的文档，反复失败的文档不会阻塞新文档。
 
 ## 页面与接口参考
 
@@ -119,7 +189,8 @@ migration `000061_wiki_page_hierarchy.up.sql` 引入独立的 `wiki_folders` 表
 - `WikiFolder` 以 `ParentID`（空串代表根）+ 物化 `Path`（`/` 连接的名称链）组织树；空文件夹可独立存在，用户可以先搭好骨架；
 - `WikiPage.FolderID` 是页面归属的**唯一事实来源**（FK → `wiki_folders.id`，空串表示 wiki 根）；
 - 页面上的 `CategoryPath` / `WikiPath` / `Depth` / `SortOrder` 是从 folder 链派生的**缓存投影**；
-- 目录最深 3 级（常量 `WikiCategoryMaxDepth = 3`），`CleanWikiCategoryPath()` 会规范化全角分隔符（`／`、`｜` → `/`）并剔除类型标签。
+- 模型生成的分类路径最深 3 级（常量 `WikiCategoryMaxDepth = 3`），`CleanWikiCategoryPath()` 会规范化全角分隔符（`／`、`｜` → `/`）并剔除「实体」「概念」等类型标签；
+- 页面放入用户建立的文件夹时，文件夹路径原样作为分类路径，名为「概念」「Concepts」等的文件夹不会被当作类型标签剔除。
 
 #### 关键字段
 
@@ -130,7 +201,7 @@ migration `000061_wiki_page_hierarchy.up.sql` 引入独立的 `wiki_folders` 表
 
 ### 发布与访问
 
-所有 Wiki 路由挂在 `/api/v1/knowledgebase/:kb_id/wiki` 之下（`internal/router/router.go`），**没有免登录的公开访问模式**，读写均受 RBAC 与 KB 访问控制约束：
+所有 Wiki 路由挂在 `/api/v1/knowledgebase/:kb_id/wiki` 之下（`internal/router/routes_knowledge.go`），**没有免登录的公开访问模式**，读写均受 RBAC 与 KB 访问控制约束：
 
 #### 读接口（Viewer + KBAccessRead）
 
@@ -172,12 +243,12 @@ migration `000061_wiki_page_hierarchy.up.sql` 引入独立的 `wiki_folders` 表
 | --- | --- | --- |
 | `wiki_read_page` | 按 slug 批量读取页面全文 | `slugs: string[]` |
 | `wiki_search` | 搜索页面（标题 / slug / 别名 / 摘要 / 内容；`query` 按大小写不敏感的 POSIX 正则解释，不是合法正则的文本如 `C++` 按字面匹配；`regex=false` 强制字面匹配） | `query`、`regex?`、`knowledge_base_ids?`、`limit?`（旧参数 `queries`、`knowledge_base_id` 仍接受） |
-| `wiki_write_page` | 创建/整页覆盖（`synthesis`、`comparison` 页只能由此创建） | `slug`、`title`、`summary`、`content`、`page_type`、`aliases?`、`source_refs?` |
-| `wiki_replace_text` | 页内精确文本替换 | `slug`、`old_text`、`new_text` |
-| `wiki_rename_page` | 重命名 slug，自动更新反向链接 | `slug`、`new_slug` |
-| `wiki_delete_page` | 删除页面并清理死链 | `slug` |
+| `wiki_write_page` | 整页修订或合并已有页面；也支持从已入库来源重建缺失衍生页，不执行文档入库 | `slug`、`title`、`summary`、`content`、`page_type`、`aliases?`、`source_refs?`、`knowledge_base_id?` |
+| `wiki_replace_text` | 页内精确文本替换 | `slug`、`old_text`、`new_text`、`knowledge_base_id?` |
+| `wiki_rename_page` | 重命名 slug，自动更新反向链接 | `slug`、`new_slug`、`knowledge_base_id?` |
+| `wiki_delete_page` | 删除页面并清理死链 | `slug`、`knowledge_base_id?` |
 | `read_document` | 回读源文档原文：元数据头 + 分块，可分页或用 `query` 在文档内定位（替代原 `wiki_read_source_doc`；仅 Wiki 的知识库同样可用，因为分块总会落库） | `id`（`dN` / `cN`）、`offset?`、`limit?`、`query?`、`regex?`、`context?` |
-| `wiki_flag_issue` | 标记页面问题 | `slug`、`issue_type ∈ {mixed_entities, contradictory_facts, out_of_date, other}`、`description` |
+| `wiki_flag_issue` | 标记页面问题 | `slug`、`issue_type ∈ {mixed_entities, contradictory_facts, out_of_date, other}`、`description`、`knowledge_base_id?` |
 | `wiki_read_issue` | 查看问题详情 | 问题 ID |
 | `wiki_update_issue` | 更新问题状态 | 问题 ID、`status ∈ {pending, ignored, resolved}` |
 
@@ -186,6 +257,7 @@ migration `000061_wiki_page_hierarchy.up.sql` 引入独立的 `wiki_folders` 表
 配套机制：
 
 - **Wiki Scope**：Agent 会话内维护 wiki KB 白名单，支持通过 `@mention` 把范围收窄到特定文档/标签，工具执行时自动过滤 `source_refs`（`internal/agent/tools/wiki_tools.go`）；
+- **编辑目标**：`wiki_write_page`、`wiki_replace_text`、`wiki_rename_page`、`wiki_delete_page` 和 `wiki_flag_issue` 支持可选的 `knowledge_base_id`（模型使用检索/读取结果中的句柄，如 `kb://1`）。跨知识库存在相同 slug 时，用它明确指定目标；该参数只能收窄到当前可写范围内的知识库。省略时仍自动定位，重名则报错并提示指定知识库。改名与删除的入链处理仅发生在选定知识库内。
 - **写权限**：检索范围只需要读权限，而改写类工具（`wiki_write_page`、`wiki_replace_text`、`wiki_rename_page`、`wiki_delete_page`、`wiki_flag_issue`、`wiki_update_issue`）只作用于调用方可编辑的知识库，即本空间的知识库，或通过组织分享获得 editor 及以上权限的知识库。调用方本身还要有写权限：空间角色 Contributor 及以上，受限 API key 需要 `ingest` 能力。以 Viewer 身份运行的 IM、网页嵌入和 MCP 端点因此只读。范围内没有可编辑的 wiki 知识库时，这些工具不会注册。共享智能体始终只读；
 - **Wiki Fixer**：内置 Agent（`types.BuiltinWikiFixerID`），负责自动修复 wiki 问题（死链、实体混淆等）。跨租户访问共享 KB 时要求租户角色 ≥ Editor，并自动提升到源租户上下文（`internal/handler/session/wiki_fixer_scope.go`）。提升后使用内置默认配置，只针对这一个 KB，不启用 MCP、技能、沙箱和联网搜索，模型回退到该 KB 自己的模型，调用方对 fixer 的自定义配置不会带进源空间；
 - **问题闭环**：`wiki_page_issues` 表 + lint 接口 + `auto-fix`，人和 Agent 都可以报告/处理问题。
@@ -208,10 +280,21 @@ TypeWikiFinalize = "wiki:finalize"
 | Reduce：页面合并 | `wiki:ingest` | 按 slug 增量更新或合并页面，输出 `SUMMARY: ...` + Markdown 正文；严格接地、禁止幻觉、去重、禁止自链接 | `WikiPageModifySystemPrompt` + `WikiPageModifyUserPrompt` |
 | Finalize：收尾 | `wiki:finalize` | 重建索引页、清理死链、补交叉链接、目录修剪——纯 SQL/图算法，**不调用 LLM** | — |
 
+部署方可设置 `WEKNORA_WIKI_REWRITE_MAX_INPUT_BYTES`，限制每次页面改写请求的消息正文合计 UTF-8 字节数，续写时计入前文。默认 `0`，保持现有调用方式。超过限制时会记录实际字节数和配置上限，保留已有页面及原始证据，跳过该次模型调用。
+
+字节限制用于本地检查，模型服务仍按自己的上下文窗口计算。排查超限更新时，可检查页面与来源材料的大小，使用能容纳完整输入的模型，或通过保留内容的页面拆分减小后续单页更新范围。
+
 辅助提示词：
 
 - `WikiTaxonomyPlanPrompt`：为同一批次的所有实体/概念统一规划目录路径（最多 2 级、优先复用已有文件夹），保证目录树连贯；
-- `WikiDeduplicationPrompt`：判断新抽取项是否与既有页面同指一物，核心原则是 **"related ≠ same"**（相关不等于相同），返回 `{ merges: { "entity/new": "entity/existing" } }`。
+- `WikiDeduplicationPrompt`：判断新抽取项是否与既有页面同指一物，核心原则是 **"related ≠ same"**（相关不等于相同），返回 `{ merges: { "entity/new": "entity/existing" } }`。名称与别名双向比对（名称对别名、别名对别名），但共享的别名或缩写本身不足以判定为同一事物。
+
+去重与写入的其他规则：
+
+- **同名跨类型复用**：重新解析时模型可能把同一事物先判为 `concept/X`、后判为 `entity/X`。没有同类型页面时，标题归一化后相同的另一类型页面会被直接更新，而不是再建一个孪生页面；
+- **引用图片带说明**：Reduce 阶段读取被引用分块时，会把图片的 caption / OCR 文本内联进分块内容，模型能判断图片是否与页面相关；
+- **整页重写被截断**：整页重写因输出长度上限被截断时，最多续写 3 轮并无缝拼接；仍未写完则放弃本次写入并记录警告，不会把半页内容写回页面；
+- **单个汉字不自动加链接**：标题只有一个汉字的页面仍可存在，但不会在其他页面正文中自动为该字添加链接，避免把「风沙」「核心」等词误链接。
 
 #### 抽取粒度
 
@@ -233,6 +316,8 @@ TypeWikiFinalize = "wiki:finalize"
 | `IngestMapParallel` | 10 | Map 阶段（每文档抽取+引文）errgroup 并发数 |
 | `IngestReduceParallel` | 10 | Reduce 阶段（每 slug 写页面）并发数 |
 | `IngestMaxInflight` | 4 | 同一 KB 最大并发批次（保证跨 KB 公平） |
+
+目录规划阶段计算文件夹与条目的 embedding 时，和其他 embedding 调用一样按 `BATCH_EMBED_SIZE` 分批请求，不会因单次输入过多被模型服务拒绝。
 
 #### 生成流程图
 
@@ -278,10 +363,10 @@ flowchart TD
 | 数据结构 | `internal/types/wiki_page.go` |
 | HTTP Handler | `internal/handler/wiki_page.go` |
 | 生成管道 | `internal/application/service/wiki_ingest.go`、`wiki_ingest_batch.go`、`wiki_ingest_cite.go`、`wiki_ingest_dedup.go`、`wiki_ingest_taxonomy.go` |
-| 页面服务 | `internal/application/service/wiki_page.go`、`wiki_linkify.go`、`wiki_lint.go`、`wiki_slug_alias.go`、`wiki_slug_handles.go` |
+| 页面服务 | `internal/application/service/wiki_page.go`、`wiki_linkify.go`、`wiki_lint.go`、`wiki_slug_handles.go` |
 | LLM 提示词 | `internal/agent/prompts_wiki.go` |
 | Agent 工具 | `internal/agent/tools/wiki_*.go`（注册于 `internal/agent/tools/definitions.go`） |
 | 失败恢复 | `internal/container/recover_pending_wiki_tasks.go` |
-| 路由 | `internal/router/router.go`（行为测试见 `internal/router/router_wiki_test.go`） |
+| 路由 | `internal/router/routes_knowledge.go` 的 `RegisterWikiPageRoutes`（行为测试见 `internal/router/router_wiki_test.go`） |
 | 数据库迁移 | `migrations/versioned/000037_wiki_and_indexing.up.sql`、`000061_wiki_page_hierarchy.up.sql`、`000077_remove_wiki_log.up.sql` |
 | 前端 | `frontend/src/views/knowledge/wiki/WikiBrowser.vue`、`frontend/src/api/wiki/`、`frontend/src/utils/wikiToolReferences.ts` |

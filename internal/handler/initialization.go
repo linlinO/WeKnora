@@ -22,13 +22,14 @@ import (
 	"github.com/Tencent/WeKnora/internal/handler/dto"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/middleware"
+	modelapi "github.com/Tencent/WeKnora/internal/models/api"
 	"github.com/Tencent/WeKnora/internal/models/asr"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/models/embedding"
+	"github.com/Tencent/WeKnora/internal/models/providers"
 	"github.com/Tencent/WeKnora/internal/models/rerank"
 	"github.com/Tencent/WeKnora/internal/models/utils/ollama"
-	"github.com/Tencent/WeKnora/internal/models/vendors/lkeap"
-	"github.com/Tencent/WeKnora/internal/models/vendors/volcengine"
+	"github.com/Tencent/WeKnora/internal/models/vlm"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/Tencent/WeKnora/internal/utils"
@@ -97,20 +98,33 @@ func NewInitializationHandler(
 
 // KBModelConfigRequest 知识库模型配置请求（简化版，只传模型ID）
 type KBModelConfigRequest struct {
-	LLMModelID       string           `json:"llmModelId"       binding:"required"`
-	EmbeddingModelID string           `json:"embeddingModelId"` // optional when RAG indexing is disabled
-	VLMConfig        *types.VLMConfig `json:"vlm_config"`
-	ASRConfig        *types.ASRConfig `json:"asr_config"`
+	LLMModelID       string `json:"llmModelId"       binding:"required"`
+	EmbeddingModelID string `json:"embeddingModelId"` // optional when RAG indexing is disabled
+	VLMConfig        *struct {
+		Enabled             *bool   `json:"enabled"`
+		ModelID             *string `json:"model_id"`
+		DescriptionLanguage *string `json:"description_language"`
+		CustomInstructions  *string `json:"custom_instructions"`
+		ModelName           *string `json:"model_name"`
+		BaseURL             *string `json:"base_url"`
+		APIKey              *string `json:"api_key"`
+		InterfaceType       *string `json:"interface_type"`
+	} `json:"vlm_config"`
+	ASRConfig *struct {
+		Enabled  *bool   `json:"enabled"`
+		ModelID  *string `json:"model_id"`
+		Language *string `json:"language"`
+	} `json:"asr_config"`
 
 	// 文档分块配置
 	DocumentSplitting struct {
-		ChunkSize         int                      `json:"chunkSize"`
-		ChunkOverlap      int                      `json:"chunkOverlap"`
-		Separators        []string                 `json:"separators"`
-		ParserEngineRules []types.ParserEngineRule `json:"parserEngineRules,omitempty"`
-		EnableParentChild bool                     `json:"enableParentChild"`
-		ParentChunkSize   int                      `json:"parentChunkSize,omitempty"`
-		ChildChunkSize    int                      `json:"childChunkSize,omitempty"`
+		ChunkSize         *int                      `json:"chunkSize"`
+		ChunkOverlap      *int                      `json:"chunkOverlap"`
+		Separators        *[]string                 `json:"separators"`
+		ParserEngineRules *[]types.ParserEngineRule `json:"parserEngineRules,omitempty"`
+		EnableParentChild *bool                     `json:"enableParentChild"`
+		ParentChunkSize   *int                      `json:"parentChunkSize,omitempty"`
+		ChildChunkSize    *int                      `json:"childChunkSize,omitempty"`
 		// Strategy / TokenLimit / Languages use pointer types so the
 		// handler can distinguish "field absent in payload" (no change)
 		// from "field present with empty/zero value" (clear / disable).
@@ -124,7 +138,7 @@ type KBModelConfigRequest struct {
 
 	// 多模态配置（仅模型相关；存储引擎在 storageProvider 中配置）
 	Multimodal struct {
-		Enabled bool `json:"enabled"`
+		Enabled *bool `json:"enabled"`
 	} `json:"multimodal"`
 
 	// 存储引擎选择（"local" | "minio" | "cos"），影响文档上传与文档内图片存储，参数从全局设置读取
@@ -133,19 +147,20 @@ type KBModelConfigRequest struct {
 
 	// 知识图谱配置
 	NodeExtract struct {
-		Enabled            bool                  `json:"enabled"`
-		Text               string                `json:"text"`
-		Tags               []string              `json:"tags"`
-		Nodes              []types.GraphNode     `json:"nodes"`
-		Relations          []types.GraphRelation `json:"relations"`
-		CustomInstructions string                `json:"customInstructions"`
+		Enabled            *bool                  `json:"enabled"`
+		Text               *string                `json:"text"`
+		Tags               *[]string              `json:"tags"`
+		Nodes              *[]types.GraphNode     `json:"nodes"`
+		Relations          *[]types.GraphRelation `json:"relations"`
+		CustomInstructions *string                `json:"customInstructions"`
 	} `json:"nodeExtract"`
 
 	// 问题生成配置
 	QuestionGeneration struct {
-		Enabled            bool   `json:"enabled"`
-		QuestionCount      int    `json:"questionCount"`
-		CustomInstructions string `json:"customInstructions"`
+		ModelID            *string `json:"modelId,omitempty"`
+		Enabled            *bool   `json:"enabled"`
+		QuestionCount      *int    `json:"questionCount"`
+		CustomInstructions *string `json:"customInstructions"`
 	} `json:"questionGeneration"`
 }
 
@@ -231,7 +246,7 @@ type InitializationRequest struct {
 // @Produce      json
 // @Param        kbId     path      string               true  "知识库ID"
 // @Param        request  body      KBModelConfigRequest true  "配置请求"
-// @Success      200      {object}  map[string]interface{}  "更新成功"
+// @Success      200      {object}  handler.MessageResponse  "更新成功"
 // @Failure      400      {object}  errors.AppError         "请求参数错误"
 // @Failure      404      {object}  errors.AppError         "知识库不存在"
 // @Security     Bearer
@@ -256,6 +271,14 @@ func (h *InitializationHandler) UpdateKBConfig(c *gin.Context) {
 		return
 	}
 	ownWorkspace, err := kbSettingsAccess(c, kb)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+
+	questionModelID, err := h.resolveQuestionGenerationModel(
+		ctx, req.QuestionGeneration.ModelID, kb.QuestionGenerationConfig,
+	)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -300,55 +323,97 @@ func (h *InitializationHandler) UpdateKBConfig(c *gin.Context) {
 		kb.EmbeddingModelID = req.EmbeddingModelID
 	}
 
-	// 处理多模态模型配置
-	kb.VLMConfig = types.VLMConfig{}
-	if req.VLMConfig != nil && req.Multimodal.Enabled && req.VLMConfig.ModelID != "" {
-		vllmModel, err := h.modelService.GetModelByID(ctx, req.VLMConfig.ModelID)
-		if err != nil || vllmModel == nil {
-			logger.Warn(ctx, "VLM model not found")
-		} else {
-			kb.VLMConfig.Enabled = req.VLMConfig.Enabled
-			kb.VLMConfig.ModelID = req.VLMConfig.ModelID
+	// Merge only supplied fields: model-only requests must preserve KB settings.
+	if req.Multimodal.Enabled != nil {
+		kb.VLMConfig.Enabled = *req.Multimodal.Enabled
+	}
+	if req.VLMConfig != nil {
+		if req.VLMConfig.Enabled != nil {
+			kb.VLMConfig.Enabled = *req.VLMConfig.Enabled
+		}
+		if req.VLMConfig.ModelID != nil {
+			kb.VLMConfig.ModelID = *req.VLMConfig.ModelID
+		}
+		if req.VLMConfig.DescriptionLanguage != nil {
+			kb.VLMConfig.DescriptionLanguage = strings.TrimSpace(*req.VLMConfig.DescriptionLanguage)
+		}
+		if req.VLMConfig.CustomInstructions != nil {
+			kb.VLMConfig.CustomInstructions = strings.TrimSpace(*req.VLMConfig.CustomInstructions)
+		}
+		if req.VLMConfig.ModelName != nil {
+			kb.VLMConfig.ModelName = *req.VLMConfig.ModelName
+		}
+		if req.VLMConfig.BaseURL != nil {
+			kb.VLMConfig.BaseURL = *req.VLMConfig.BaseURL
+		}
+		if req.VLMConfig.APIKey != nil {
+			kb.VLMConfig.APIKey = *req.VLMConfig.APIKey
+		}
+		if req.VLMConfig.InterfaceType != nil {
+			kb.VLMConfig.InterfaceType = *req.VLMConfig.InterfaceType
+		}
+
+		if req.VLMConfig.ModelID != nil && kb.VLMConfig.Enabled && kb.VLMConfig.ModelID != "" {
+			model, err := h.modelService.GetModelByID(ctx, kb.VLMConfig.ModelID)
+			if err != nil || model == nil {
+				logger.Warn(ctx, "VLM model not found")
+				kb.VLMConfig.Enabled = false
+				kb.VLMConfig.ModelID = ""
+			}
 		}
 	}
-	if !kb.VLMConfig.Enabled {
+	if (req.Multimodal.Enabled != nil && !*req.Multimodal.Enabled) ||
+		(req.VLMConfig != nil && req.VLMConfig.Enabled != nil && !*req.VLMConfig.Enabled) {
+		// Legacy bindings also enable VLM, independently of Enabled.
+		kb.VLMConfig.Enabled = false
 		kb.VLMConfig.ModelID = ""
+		kb.VLMConfig.ModelName = ""
+		kb.VLMConfig.BaseURL = ""
 	}
+	if req.ASRConfig != nil {
+		if req.ASRConfig.Enabled != nil {
+			kb.ASRConfig.Enabled = *req.ASRConfig.Enabled
+		}
+		if req.ASRConfig.ModelID != nil {
+			kb.ASRConfig.ModelID = *req.ASRConfig.ModelID
+		}
+		if req.ASRConfig.Language != nil {
+			kb.ASRConfig.Language = *req.ASRConfig.Language
+		}
 
-	// 处理ASR语音识别配置
-	kb.ASRConfig = types.ASRConfig{}
-	if req.ASRConfig != nil && req.ASRConfig.Enabled && req.ASRConfig.ModelID != "" {
-		asrModel, err := h.modelService.GetModelByID(ctx, req.ASRConfig.ModelID)
-		if err != nil || asrModel == nil {
-			logger.Warn(ctx, "ASR model not found")
-		} else {
-			kb.ASRConfig.Enabled = true
-			kb.ASRConfig.ModelID = req.ASRConfig.ModelID
-			kb.ASRConfig.Language = req.ASRConfig.Language
+		if req.ASRConfig.ModelID != nil && kb.ASRConfig.Enabled && kb.ASRConfig.ModelID != "" {
+			model, err := h.modelService.GetModelByID(ctx, kb.ASRConfig.ModelID)
+			if err != nil || model == nil {
+				logger.Warn(ctx, "ASR model not found")
+				kb.ASRConfig.Enabled = false
+				kb.ASRConfig.ModelID = ""
+			}
+		}
+		if req.ASRConfig.Enabled != nil && !*req.ASRConfig.Enabled {
+			kb.ASRConfig.ModelID = ""
 		}
 	}
-
-	// 更新文档分块配置
-	if req.DocumentSplitting.ChunkSize > 0 {
-		kb.ChunkingConfig.ChunkSize = req.DocumentSplitting.ChunkSize
+	if req.DocumentSplitting.ChunkSize != nil {
+		kb.ChunkingConfig.ChunkSize = *req.DocumentSplitting.ChunkSize
 	}
-	if req.DocumentSplitting.ChunkOverlap >= 0 {
-		kb.ChunkingConfig.ChunkOverlap = req.DocumentSplitting.ChunkOverlap
+	if req.DocumentSplitting.ChunkOverlap != nil {
+		kb.ChunkingConfig.ChunkOverlap = *req.DocumentSplitting.ChunkOverlap
 	}
-	if len(req.DocumentSplitting.Separators) > 0 {
-		kb.ChunkingConfig.Separators = req.DocumentSplitting.Separators
+	if req.DocumentSplitting.Separators != nil {
+		kb.ChunkingConfig.Separators = *req.DocumentSplitting.Separators
 	}
-	kb.ChunkingConfig.ParserEngineRules = req.DocumentSplitting.ParserEngineRules
-	kb.ChunkingConfig.EnableParentChild = req.DocumentSplitting.EnableParentChild
-	if req.DocumentSplitting.ParentChunkSize > 0 {
-		kb.ChunkingConfig.ParentChunkSize = req.DocumentSplitting.ParentChunkSize
+	if req.DocumentSplitting.ParserEngineRules != nil {
+		kb.ChunkingConfig.ParserEngineRules = *req.DocumentSplitting.ParserEngineRules
 	}
-	if req.DocumentSplitting.ChildChunkSize > 0 {
-		kb.ChunkingConfig.ChildChunkSize = req.DocumentSplitting.ChildChunkSize
+	if req.DocumentSplitting.EnableParentChild != nil {
+		kb.ChunkingConfig.EnableParentChild = *req.DocumentSplitting.EnableParentChild
 	}
-	// Pointer-based fields support clearing (empty string / 0 / empty slice
-	// is a valid "user picked default again" signal; absent in payload means
-	// "no change").
+	if req.DocumentSplitting.ParentChunkSize != nil {
+		kb.ChunkingConfig.ParentChunkSize = *req.DocumentSplitting.ParentChunkSize
+	}
+	if req.DocumentSplitting.ChildChunkSize != nil {
+		kb.ChunkingConfig.ChildChunkSize = *req.DocumentSplitting.ChildChunkSize
+	}
 	if req.DocumentSplitting.Strategy != nil {
 		kb.ChunkingConfig.Strategy = *req.DocumentSplitting.Strategy
 	}
@@ -360,17 +425,6 @@ func (h *InitializationHandler) UpdateKBConfig(c *gin.Context) {
 	}
 	if req.DocumentSplitting.TableMetadataInstructions != nil {
 		kb.ChunkingConfig.TableMetadataInstructions = strings.TrimSpace(*req.DocumentSplitting.TableMetadataInstructions)
-	}
-
-	// 更新多模态配置
-	if req.Multimodal.Enabled {
-		// VLM model already set above
-	} else {
-		kb.VLMConfig.ModelID = ""
-	}
-	if req.VLMConfig != nil {
-		kb.VLMConfig.DescriptionLanguage = strings.TrimSpace(req.VLMConfig.DescriptionLanguage)
-		kb.VLMConfig.CustomInstructions = strings.TrimSpace(req.VLMConfig.CustomInstructions)
 	}
 
 	// Storage backends resolve per workspace and belong to the owner's
@@ -386,55 +440,72 @@ func (h *InitializationHandler) UpdateKBConfig(c *gin.Context) {
 		return
 	}
 
-	// 更新知识图谱配置
-	if req.NodeExtract.Enabled {
-		// 转换 Nodes 和 Relations 为指针类型
-		nodes := make([]*types.GraphNode, len(req.NodeExtract.Nodes))
-		for i := range req.NodeExtract.Nodes {
-			nodes[i] = &req.NodeExtract.Nodes[i]
+	if req.NodeExtract.Enabled != nil ||
+		req.NodeExtract.Text != nil ||
+		req.NodeExtract.Tags != nil ||
+		req.NodeExtract.Nodes != nil ||
+		req.NodeExtract.Relations != nil ||
+		req.NodeExtract.CustomInstructions != nil {
+		if kb.ExtractConfig == nil {
+			kb.ExtractConfig = &types.ExtractConfig{}
 		}
-		relations := make([]*types.GraphRelation, len(req.NodeExtract.Relations))
-		for i := range req.NodeExtract.Relations {
-			relations[i] = &req.NodeExtract.Relations[i]
+		if req.NodeExtract.Enabled != nil {
+			kb.ExtractConfig.Enabled = *req.NodeExtract.Enabled
 		}
-
-		kb.ExtractConfig = &types.ExtractConfig{
-			Enabled:            req.NodeExtract.Enabled,
-			Text:               req.NodeExtract.Text,
-			Tags:               req.NodeExtract.Tags,
-			Nodes:              nodes,
-			Relations:          relations,
-			CustomInstructions: strings.TrimSpace(req.NodeExtract.CustomInstructions),
+		if req.NodeExtract.Text != nil {
+			kb.ExtractConfig.Text = *req.NodeExtract.Text
 		}
-	} else if kb.ExtractConfig != nil {
-		kb.ExtractConfig.Enabled = false
-	} else {
-		kb.ExtractConfig = &types.ExtractConfig{Enabled: false}
+		if req.NodeExtract.Tags != nil {
+			kb.ExtractConfig.Tags = *req.NodeExtract.Tags
+		}
+		if req.NodeExtract.Nodes != nil {
+			kb.ExtractConfig.Nodes = make([]*types.GraphNode, len(*req.NodeExtract.Nodes))
+			for i := range *req.NodeExtract.Nodes {
+				kb.ExtractConfig.Nodes[i] = &(*req.NodeExtract.Nodes)[i]
+			}
+		}
+		if req.NodeExtract.Relations != nil {
+			kb.ExtractConfig.Relations = make([]*types.GraphRelation, len(*req.NodeExtract.Relations))
+			for i := range *req.NodeExtract.Relations {
+				kb.ExtractConfig.Relations[i] = &(*req.NodeExtract.Relations)[i]
+			}
+		}
+		if req.NodeExtract.CustomInstructions != nil {
+			kb.ExtractConfig.CustomInstructions = strings.TrimSpace(*req.NodeExtract.CustomInstructions)
+		}
+		if err := validateExtractConfig(kb.ExtractConfig); err != nil {
+			logger.Error(ctx, "Invalid extract configuration", err)
+			_ = c.Error(err)
+			return
+		}
 	}
-	if err := validateExtractConfig(kb.ExtractConfig); err != nil {
-		logger.Error(ctx, "Invalid extract configuration", err)
-		c.Error(err)
-		return
-	}
-
-	// 更新问题生成配置
-	if req.QuestionGeneration.Enabled {
-		questionCount := req.QuestionGeneration.QuestionCount
-		if questionCount <= 0 {
-			questionCount = 3
+	if req.QuestionGeneration.Enabled != nil ||
+		req.QuestionGeneration.QuestionCount != nil ||
+		req.QuestionGeneration.CustomInstructions != nil ||
+		req.QuestionGeneration.ModelID != nil {
+		firstEnable := kb.QuestionGenerationConfig == nil || !kb.QuestionGenerationConfig.Enabled
+		if kb.QuestionGenerationConfig == nil {
+			kb.QuestionGenerationConfig = &types.QuestionGenerationConfig{}
 		}
-		if questionCount > 10 {
-			questionCount = 10
+		if req.QuestionGeneration.Enabled != nil {
+			kb.QuestionGenerationConfig.Enabled = *req.QuestionGeneration.Enabled
 		}
-		kb.QuestionGenerationConfig = &types.QuestionGenerationConfig{
-			Enabled:            true,
-			QuestionCount:      questionCount,
-			CustomInstructions: strings.TrimSpace(req.QuestionGeneration.CustomInstructions),
+		if req.QuestionGeneration.QuestionCount != nil {
+			kb.QuestionGenerationConfig.QuestionCount = *req.QuestionGeneration.QuestionCount
 		}
-	} else {
-		kb.QuestionGenerationConfig = &types.QuestionGenerationConfig{
-			Enabled:            false,
-			CustomInstructions: strings.TrimSpace(req.QuestionGeneration.CustomInstructions),
+		if req.QuestionGeneration.CustomInstructions != nil {
+			kb.QuestionGenerationConfig.CustomInstructions = strings.TrimSpace(
+				*req.QuestionGeneration.CustomInstructions,
+			)
+		}
+		kb.QuestionGenerationConfig.ModelID = questionModelID
+		// Default only a first enable without an explicit count.
+		if firstEnable && req.QuestionGeneration.Enabled != nil && *req.QuestionGeneration.Enabled &&
+			req.QuestionGeneration.QuestionCount == nil && kb.QuestionGenerationConfig.QuestionCount <= 0 {
+			kb.QuestionGenerationConfig.QuestionCount = 3
+		}
+		if req.QuestionGeneration.QuestionCount != nil && kb.QuestionGenerationConfig.QuestionCount > 10 {
+			kb.QuestionGenerationConfig.QuestionCount = 10
 		}
 	}
 	types.NormalizeKnowledgeBasePromptInstructions(kb)
@@ -499,6 +570,11 @@ func kbStorageBindingChanged(kb *types.KnowledgeBase, backendID, provider string
 func (h *InitializationHandler) applyKBStorageBinding(
 	ctx context.Context, kb *types.KnowledgeBase, kbID string, req *KBModelConfigRequest,
 ) error {
+	// Model-only clients omit storage fields. Keep the stored binding and
+	// provider projection instead of implicitly switching them to local.
+	if strings.TrimSpace(req.StorageBackendID) == "" && strings.TrimSpace(req.StorageProvider) == "" {
+		return nil
+	}
 	// Bind the concrete storage instance. Provider remains a compatibility
 	// projection for older clients and historical rows.
 	if strings.TrimSpace(req.StorageBackendID) != "" {
@@ -1279,7 +1355,7 @@ func (h *InitializationHandler) DownloadOllamaModel(c *gin.Context) {
 // @Accept       json
 // @Produce      json
 // @Param        taskId  path      string  true  "任务ID"
-// @Success      200     {object}  map[string]interface{}  "下载进度"
+// @Success      200     {object}  handler.DataResponse{data=handler.DownloadTask}  "下载进度"
 // @Failure      404     {object}  errors.AppError         "任务不存在"
 // @Security     Bearer
 // @Security     ApiKeyAuth
@@ -1313,7 +1389,7 @@ func (h *InitializationHandler) GetDownloadProgress(c *gin.Context) {
 // @Tags         初始化
 // @Accept       json
 // @Produce      json
-// @Success      200  {object}  map[string]interface{}  "任务列表"
+// @Success      200  {object}  handler.DataResponse{data=[]handler.DownloadTask}  "任务列表"
 // @Security     Bearer
 // @Security     ApiKeyAuth
 // @Router       /initialization/ollama/download/tasks [get]
@@ -1742,6 +1818,7 @@ func (h *InitializationHandler) buildConfigResponse(ctx context.Context, models 
 		config["questionGeneration"] = map[string]interface{}{
 			"enabled":            kb.QuestionGenerationConfig.Enabled,
 			"questionCount":      kb.QuestionGenerationConfig.QuestionCount,
+			"modelId":            kb.QuestionGenerationConfig.ModelID,
 			"customInstructions": kb.QuestionGenerationConfig.CustomInstructions,
 		}
 	} else {
@@ -1755,7 +1832,7 @@ func (h *InitializationHandler) buildConfigResponse(ctx context.Context, models 
 
 // ModelTestRequest 统一的"测试连接"请求体。
 //
-// 四种模型（chat/embedding/rerank/asr）的测试接口共享同一份结构，以便：
+// 聊天、视觉、Embedding、Rerank 和 ASR 的测试接口共享同一份结构，以便：
 //   - 前端只需维护一份表单 → 后端映射。
 //   - 后端可以直接把请求转成 *types.Model，再调用各包的 ConfigFromModel，
 //     与生产路径（service.modelService.GetXxxModel）走完全相同的装配流程，
@@ -1764,16 +1841,17 @@ func (h *InitializationHandler) buildConfigResponse(ctx context.Context, models 
 // 所有 provider/model 通用字段都在这里集中声明；若未来新增字段（比如现在的
 // custom_headers），只需改一处，生产路径和测试路径会同时生效。
 type ModelTestRequest struct {
-	Source                    string            `json:"source"` // 为空时按需默认为 "remote"
-	ModelName                 string            `json:"modelName" binding:"required"`
-	BaseURL                   string            `json:"baseUrl"`
-	APIKey                    string            `json:"apiKey"`
-	Provider                  string            `json:"provider"`
-	InterfaceType             string            `json:"interfaceType,omitempty"`
-	Dimension                 int               `json:"dimension,omitempty"`
-	SupportsDimensionOverride bool              `json:"supportsDimensionOverride,omitempty"`
-	CustomHeaders             map[string]string `json:"customHeaders,omitempty"`
-	ExtraConfig               map[string]string `json:"extraConfig,omitempty"`
+	Spec                      *types.ModelSpecOverride `json:"spec,omitempty"`
+	Source                    string                   `json:"source"` // 为空时按需默认为 "remote"
+	ModelName                 string                   `json:"modelName" binding:"required"`
+	BaseURL                   string                   `json:"baseUrl"`
+	APIKey                    string                   `json:"apiKey"`
+	Provider                  string                   `json:"provider"`
+	InterfaceType             string                   `json:"interfaceType,omitempty"`
+	Dimension                 int                      `json:"dimension,omitempty"`
+	SupportsDimensionOverride bool                     `json:"supportsDimensionOverride,omitempty"`
+	CustomHeaders             map[string]string        `json:"customHeaders,omitempty"`
+	ExtraConfig               map[string]string        `json:"extraConfig,omitempty"`
 	// AppSecret 用于 LKEAP / Volcengine Rerank 等需要第二段密钥的场景（对应模型 Parameters.AppSecret）。
 	AppSecret string `json:"appSecret,omitempty"`
 	// ModelID, when set, instructs the handler to substitute any missing
@@ -1785,6 +1863,27 @@ type ModelTestRequest struct {
 	// stored values, so a user can validate a new endpoint against the
 	// existing credentials in one click.
 	ModelID string `json:"modelId,omitempty"`
+	// ModelType selects the remote connection probe and defaults to KnowledgeQA.
+	ModelType types.ModelType `json:"modelType,omitempty" enums:"KnowledgeQA,VLLM"`
+}
+
+// canTestWorkspaceModels reports whether the caller holds workspace Admin+
+// authority (rather than passing AdminOrSystemAdmin solely as a SystemAdmin
+// editing a platform built-in model from a non-Admin workspace role).
+func (h *InitializationHandler) canTestWorkspaceModels(ctx context.Context) bool {
+	if types.IsSystemAdminBuiltinOnlyFromContext(ctx) {
+		return false
+	}
+	if _, ok := types.TenantAPIKeyScopeFromContext(ctx); ok {
+		return true
+	}
+	if types.CallerFromContext(ctx).Role.HasPermission(types.TenantRoleAdmin) {
+		return true
+	}
+	if middleware.IsCrossTenantSuperuser(ctx, h.config) {
+		return true
+	}
+	return h.config == nil || !h.config.Tenant.IsRBACEnforced()
 }
 
 // fillSecretsFromStoredModel mutates req in place: if req.ModelID is set
@@ -1792,29 +1891,58 @@ type ModelTestRequest struct {
 // the stored (and decrypted) model is copied in. The stored ExtraConfig is
 // filled in as well when the request does not carry one — provider-specific
 // settings (thinking_control, api_version, remote_model_name, ...) must
-// apply to the connection test exactly as they apply to real traffic, and
-// the frontend only sends extraConfig when the user actively edits it.
+// apply to the connection test exactly as they apply to real traffic.
+// Vision probes also inherit an omitted interfaceType from the stored VLM.
 // Non-empty request values are always preferred — they represent the user
-// actively typing a new key they want to verify. Missing or inaccessible
-// model is treated as a no-op (the connection test will fail downstream
-// with a clearer "missing apiKey" error than we could produce here).
-func (h *InitializationHandler) fillSecretsFromStoredModel(ctx context.Context, req *ModelTestRequest) {
-	if req == nil || req.ModelID == "" {
-		return
+// actively typing a new key they want to verify.
+//
+// Platform built-in models belong to system administrators; non-system-admins
+// must never substitute built-in credentials into an arbitrary test request
+// (otherwise a workspace admin could redirect BaseURL and exfiltrate platform
+// APIKey / AppSecret / secret extra_config). Missing or inaccessible tenant
+// models remain a no-op for workspace admins so downstream validation reports
+// the missing key.
+func (h *InitializationHandler) fillSecretsFromStoredModel(
+	ctx context.Context, req *ModelTestRequest,
+) (*types.Model, error) {
+	if req == nil || req.ModelID == "" || h.modelService == nil {
+		if !h.canTestWorkspaceModels(ctx) {
+			return nil, errors.NewForbiddenError("only workspace administrators can test workspace models")
+		}
+		return nil, nil
 	}
 	// A request that already carries every secret needs no lookup — but a
 	// secret stored in extra_config (LKEAP / Volcengine secret_key) is
 	// redacted by GET, so "extraConfig is present" does not mean it is
 	// complete.
-	if req.APIKey != "" && req.AppSecret != "" && req.ExtraConfig != nil &&
+	needsInterfaceType := req.ModelType == types.ModelTypeVLLM && req.InterfaceType == ""
+	if !needsInterfaceType && req.APIKey != "" && req.AppSecret != "" && req.ExtraConfig != nil && req.Spec != nil &&
 		dto.HasAllSecretExtras(req.Provider, req.BaseURL, req.ExtraConfig) {
-		return
+		return nil, nil
 	}
 	stored, err := h.modelService.GetModelByID(ctx, req.ModelID)
 	if err != nil || stored == nil {
+		if !h.canTestWorkspaceModels(ctx) {
+			return nil, errors.NewForbiddenError("only workspace administrators can test workspace models")
+		}
 		logger.Warnf(ctx, "test-connection: stored model %s not found, leaving secrets empty: %v",
 			utils.SanitizeForLog(req.ModelID), err)
-		return
+		return nil, nil
+	}
+	if stored.IsBuiltin {
+		if !types.IsSystemAdminFromContext(ctx) {
+			logger.Warnf(ctx, "test-connection: non-system-admin attempted to test builtin model %s",
+				utils.SanitizeForLog(req.ModelID))
+			return nil, errors.NewForbiddenError("only system administrators can test builtin models")
+		}
+	} else if !h.canTestWorkspaceModels(ctx) {
+		return nil, errors.NewForbiddenError("only workspace administrators can test workspace models")
+	}
+	if needsInterfaceType && stored.Type == types.ModelTypeVLLM {
+		req.InterfaceType = stored.Parameters.InterfaceType
+	}
+	if req.Spec == nil && req.Provider == stored.Parameters.Provider {
+		req.Spec = stored.Parameters.Spec
 	}
 	if req.APIKey == "" {
 		req.APIKey = stored.Parameters.APIKey
@@ -1831,6 +1959,7 @@ func (h *InitializationHandler) fillSecretsFromStoredModel(ctx context.Context, 
 		dto.VendorRef{Provider: stored.Parameters.Provider, BaseURL: stored.Parameters.BaseURL},
 		dto.VendorRef{Provider: req.Provider, BaseURL: req.BaseURL},
 	)
+	return stored, nil
 }
 
 // RemoteModelCheckRequest 兼容旧 swagger 定义。
@@ -1872,6 +2001,7 @@ func (h *InitializationHandler) buildTestModel(
 			Provider:      req.Provider,
 			InterfaceType: req.InterfaceType,
 			ExtraConfig:   req.ExtraConfig,
+			Spec:          req.Spec,
 			CustomHeaders: req.CustomHeaders,
 			EmbeddingParameters: types.EmbeddingParameters{
 				Dimension:                 req.Dimension,
@@ -1898,9 +2028,44 @@ func (h *InitializationHandler) resolveTenantWeKnoraCloudCreds(ctx context.Conte
 	return creds.AppID, creds.AppSecret, true
 }
 
+// resolveTestWeKnoraCloudCreds resolves WeKnoraCloud AppID/AppSecret for a
+// model connection test. The stored row's own credentials take precedence;
+// falling back to the active workspace's WeKnoraCloud credentials is restricted
+// to non-builtin workspace tests by callers with workspace Admin+ authority so
+// a built-in test never sends or exfiltrates the active workspace's AppSecret.
+func (h *InitializationHandler) resolveTestWeKnoraCloudCreds(
+	ctx context.Context, stored *types.Model, model *types.Model,
+) (string, string, bool) {
+	if model.Parameters.Provider != providers.WeKnoraCloudID {
+		return "", "", true
+	}
+	var appID string
+	if stored != nil {
+		appID = stored.Parameters.AppID
+	}
+	appSecret := decryptModelAppSecret(model.Parameters.AppSecret)
+	if appID != "" && appSecret != "" {
+		return appID, appSecret, true
+	}
+	if (stored != nil && stored.IsBuiltin) || !h.canTestWorkspaceModels(ctx) {
+		return appID, appSecret, true
+	}
+	tenantAppID, tenantAppSecret, ok := h.resolveTenantWeKnoraCloudCreds(ctx)
+	if !ok {
+		return "", "", false
+	}
+	if appID == "" {
+		appID = tenantAppID
+	}
+	if appSecret == "" {
+		appSecret = tenantAppSecret
+	}
+	return appID, appSecret, true
+}
+
 // CheckRemoteModel godoc
 // @Summary      检查远程模型
-// @Description  检查远程API模型连接是否正常
+// @Description  检查远程 API 模型连接。modelType=VLLM 时发送合成图片，收到完整的非空回复才标记为可用。省略 modelType 时检查聊天模型。
 // @Tags         初始化
 // @Accept       json
 // @Produce      json
@@ -1921,28 +2086,56 @@ func (h *InitializationHandler) CheckRemoteModel(c *gin.Context) {
 		c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}
-	h.fillSecretsFromStoredModel(ctx, &req)
-
-	if req.ModelName == "" || req.BaseURL == "" {
+	// Normalize the probe type before the stored-model lookup: the VLM probe
+	// sends a synthetic image, so a vision request must not silently fall back
+	// to the chat probe when no modelId is supplied.
+	switch req.ModelType {
+	case "":
+		req.ModelType = types.ModelTypeKnowledgeQA
+	case types.ModelTypeKnowledgeQA, types.ModelTypeVLLM:
+	default:
+		_ = c.Error(errors.NewBadRequestError("modelType must be KnowledgeQA or VLLM"))
+		return
+	}
+	stored, err := h.fillSecretsFromStoredModel(ctx, &req)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+	modelType := req.ModelType
+	if stored != nil && stored.Type == types.ModelTypeVLLM {
+		modelType = types.ModelTypeVLLM
+	}
+	model := h.buildTestModel(&req, modelType, types.ModelSourceRemote)
+	// Native Ollama uses the server-configured client. The draft URL is unused.
+	usesOllama := model.Type == types.ModelTypeVLLM && vlm.UsesOllama(model.Source, model.Parameters.InterfaceType)
+	if req.ModelName == "" || (!usesOllama && req.BaseURL == "") {
 		logger.Error(ctx, "Model name and base URL are required")
 		c.Error(errors.NewBadRequestError("模型名称和Base URL不能为空"))
 		return
 	}
 
-	if err := utils.ValidateURLForSSRF(req.BaseURL); err != nil {
-		logger.Warnf(ctx, "SSRF validation failed for remote model BaseURL: %v", err)
-		c.Error(errors.NewBadRequestError(utils.FormatSSRFError("Base URL", req.BaseURL, err)))
-		return
+	if !usesOllama {
+		if err := utils.ValidateURLForSSRF(req.BaseURL); err != nil {
+			logger.Warnf(ctx, "SSRF validation failed for remote model BaseURL: %v", err)
+			_ = c.Error(errors.NewBadRequestError(utils.FormatSSRFError("Base URL", req.BaseURL, err)))
+			return
+		}
 	}
-	appID, appSecret, ok := h.resolveTenantWeKnoraCloudCreds(ctx)
+
+	appID, appSecret, ok := h.resolveTestWeKnoraCloudCreds(ctx, stored, model)
 	if !ok {
 		logger.Error(ctx, "Tenant info not found")
 		c.Error(errors.NewBadRequestError("空间信息未找到"))
 		return
 	}
-
-	model := h.buildTestModel(&req, types.ModelTypeKnowledgeQA, types.ModelSourceRemote)
-	available, message := h.checkChatModelConnection(ctx, model, appID, appSecret)
+	var available bool
+	var message string
+	if model.Type == types.ModelTypeVLLM {
+		available, message = h.checkVisionModelConnection(ctx, model, appID, appSecret)
+	} else {
+		available, message = h.checkChatModelConnection(ctx, model, appID, appSecret)
+	}
 
 	logger.Infof(ctx, "Remote model check completed, available: %v, message: %s", available, message)
 
@@ -1978,7 +2171,11 @@ func (h *InitializationHandler) TestEmbeddingModel(c *gin.Context) {
 		c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}
-	h.fillSecretsFromStoredModel(ctx, &req)
+	stored, err := h.fillSecretsFromStoredModel(ctx, &req)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
 	if req.Source == "" {
 		req.Source = string(types.ModelSourceRemote)
 	}
@@ -2008,14 +2205,13 @@ func (h *InitializationHandler) TestEmbeddingModel(c *gin.Context) {
 		}
 	}
 
-	appID, appSecret, ok := h.resolveTenantWeKnoraCloudCreds(ctx)
+	model := h.buildTestModel(&req, types.ModelTypeEmbedding, types.ModelSourceRemote)
+	appID, appSecret, ok := h.resolveTestWeKnoraCloudCreds(ctx, stored, model)
 	if !ok {
 		logger.Error(ctx, "Tenant info not found")
 		c.Error(errors.NewBadRequestError("空间信息未找到"))
 		return
 	}
-
-	model := h.buildTestModel(&req, types.ModelTypeEmbedding, types.ModelSourceRemote)
 	emb, err := embedding.NewEmbedder(embedding.ConfigFromModel(model, appID, appSecret), h.pooler, h.ollamaService)
 	if err != nil {
 		logger.ErrorWithFields(ctx, err, map[string]interface{}{"model": utils.SanitizeForLog(req.ModelName)})
@@ -2043,6 +2239,27 @@ func (h *InitializationHandler) TestEmbeddingModel(c *gin.Context) {
 	})
 }
 
+// authFailureMarkers are lower-cased fragments that mark an upstream error
+// body as a credential problem, whatever status code carried it.
+var authFailureMarkers = []string{
+	"api_key_invalid", "api key not valid", "invalid api key", "invalid_api_key",
+	"unauthorized", "authentication",
+}
+
+// isAuthFailureBody reports whether an upstream error body describes a bad
+// or missing credential. Gemini's native API answers an invalid key with
+// 400 INVALID_ARGUMENT / API_KEY_INVALID, so a 400 alone does not prove the
+// key was accepted.
+func isAuthFailureBody(body string) bool {
+	b := strings.ToLower(body)
+	for _, m := range authFailureMarkers {
+		if strings.Contains(b, m) {
+			return true
+		}
+	}
+	return false
+}
+
 // classifyConnectionError maps an upstream error string to a short
 // human-readable hint in Chinese. Callers should always combine the hint
 // with the raw error message (e.g. fmt.Sprintf("%s：%v", hint, err)) so
@@ -2051,7 +2268,7 @@ func (h *InitializationHandler) TestEmbeddingModel(c *gin.Context) {
 // "what actually happened".
 func classifyConnectionError(errMsg string) string {
 	switch {
-	case strings.Contains(errMsg, "401") || strings.Contains(errMsg, "unauthorized"):
+	case strings.Contains(errMsg, "401") || isAuthFailureBody(errMsg):
 		return "认证失败，请检查API Key"
 	case strings.Contains(errMsg, "403") || strings.Contains(errMsg, "forbidden"):
 		return "权限不足，请检查API Key权限"
@@ -2085,12 +2302,19 @@ func (h *InitializationHandler) checkChatModelConnection(
 
 	_, err = chatInstance.Chat(ctx, testMessages, testOptions)
 	if err != nil {
-		errMsg := err.Error()
 		// 400 = endpoint reachable + auth ok, just a parameter mismatch
-		// (e.g. max_tokens vs max_completion_tokens). Treat as success.
-		if strings.Contains(errMsg, "status code: 400") {
+		// (e.g. max_tokens vs max_completion_tokens, or a reasoning model
+		// that cannot finish within the 1-token probe). Treat as success.
+		// Match the status code, not the message: the wording belongs to
+		// whichever HTTP client built the error and has changed before.
+		// Exception: some vendors (Gemini native) report an invalid key as
+		// 400, which must still fail the check.
+		var httpErr *modelapi.HTTPError
+		if stderrors.As(err, &httpErr) && httpErr.StatusCode == http.StatusBadRequest &&
+			!isAuthFailureBody(httpErr.Body) {
 			return true, "连接正常，模型可用"
 		}
+		errMsg := err.Error()
 		// For every other failure mode we surface a human-readable hint
 		// AND the upstream error verbatim. Swallowing the underlying
 		// message used to hide things like the actual URL the SDK
@@ -2146,7 +2370,11 @@ func (h *InitializationHandler) CheckRerankModel(c *gin.Context) {
 		c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}
-	h.fillSecretsFromStoredModel(ctx, &req)
+	stored, err := h.fillSecretsFromStoredModel(ctx, &req)
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
 
 	if req.ModelName == "" || req.BaseURL == "" {
 		logger.Error(ctx, "Model name and base URL are required")
@@ -2160,17 +2388,16 @@ func (h *InitializationHandler) CheckRerankModel(c *gin.Context) {
 		return
 	}
 
-	appID, appSecret, ok := h.resolveTenantWeKnoraCloudCreds(ctx)
+	model := h.buildTestModel(&req, types.ModelTypeRerank, types.ModelSourceRemote)
+	appID, appSecret, ok := h.resolveTestWeKnoraCloudCreds(ctx, stored, model)
 	if !ok {
 		logger.Error(ctx, "Tenant info not found")
 		c.Error(errors.NewBadRequestError("空间信息未找到"))
 		return
 	}
-
-	model := h.buildTestModel(&req, types.ModelTypeRerank, types.ModelSourceRemote)
 	// LKEAP and Volcengine rerank sign with a key pair stored on the row
 	// itself, not with the tenant's WeKnora Cloud credentials.
-	if p := model.Parameters.Provider; p == lkeap.ID || p == volcengine.ID {
+	if p := model.Parameters.Provider; p == providers.LkeapID || p == providers.VolcengineID {
 		appID = ""
 		appSecret = decryptModelAppSecret(model.Parameters.AppSecret)
 	}
@@ -2210,7 +2437,10 @@ func (h *InitializationHandler) CheckASRModel(c *gin.Context) {
 		c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}
-	h.fillSecretsFromStoredModel(ctx, &req)
+	if _, err := h.fillSecretsFromStoredModel(ctx, &req); err != nil {
+		_ = c.Error(err)
+		return
+	}
 
 	if req.ModelName == "" || req.BaseURL == "" {
 		logger.Error(ctx, "Model name and base URL are required for ASR check")
@@ -2256,6 +2486,14 @@ func (h *InitializationHandler) CheckASRModel(c *gin.Context) {
 		case strings.Contains(errMsg, "401") || strings.Contains(errMsg, "Unauthorized") || strings.Contains(errMsg, "authentication"):
 			available = false
 			message = fmt.Sprintf("认证失败，请检查API Key：%s", errMsg)
+		case strings.Contains(errMsg, "403") || strings.Contains(errMsg, "Forbidden"):
+			// Also what proxies and endpoint-security agents answer when they
+			// block the request, so the endpoint was never actually reached.
+			available = false
+			message = fmt.Sprintf("访问被拒绝，请检查API Key权限或网络代理/安全软件拦截：%s", errMsg)
+		case strings.Contains(errMsg, "timeout") || strings.Contains(errMsg, "context deadline exceeded"):
+			available = false
+			message = fmt.Sprintf("连接超时，请检查网络连接：%s", errMsg)
 		case strings.Contains(errMsg, "404") || strings.Contains(errMsg, "Not Found"):
 			available = false
 			message = fmt.Sprintf("API端点不存在，请检查Base URL：%s", errMsg)
@@ -2554,7 +2792,7 @@ type TextRelationExtractionResponse struct {
 // @Accept       json
 // @Produce      json
 // @Param        request  body      TextRelationExtractionRequest  true  "提取请求"
-// @Success      200      {object}  map[string]interface{}         "提取结果"
+// @Success      200      {object}  handler.DataResponse{data=handler.TextRelationExtractionResponse}         "提取结果"
 // @Failure      400      {object}  errors.AppError                "请求参数错误"
 // @Security     Bearer
 // @Security     ApiKeyAuth
@@ -2655,7 +2893,7 @@ type FabriTextResponse struct {
 // @Accept       json
 // @Produce      json
 // @Param        request  body      FabriTextRequest  true  "生成请求"
-// @Success      200      {object}  map[string]interface{}  "生成的文本"
+// @Success      200      {object}  handler.DataResponse{data=handler.FabriTextResponse}  "生成的文本"
 // @Failure      400      {object}  errors.AppError         "请求参数错误"
 // @Security     Bearer
 // @Security     ApiKeyAuth
@@ -2732,7 +2970,7 @@ var tagOptions = []string{
 // @Tags         初始化
 // @Accept       json
 // @Produce      json
-// @Success      200  {object}  map[string]interface{}  "生成的标签"
+// @Success      200  {object}  handler.DataResponse{data=handler.FabriTagResponse}  "生成的标签"
 // @Router       /initialization/extract/fabri-tag [post]
 func (h *InitializationHandler) FabriTag(c *gin.Context) {
 	tagRandom := RandomSelect(tagOptions, rand.Intn(len(tagOptions)-1)+1)

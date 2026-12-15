@@ -9,11 +9,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // SummaryConfig defines summary configuration
@@ -37,12 +37,14 @@ type SummaryConfig struct {
 // Sessions are now knowledge-base-independent and serve as conversation containers.
 // All configuration comes from custom agent at query time.
 type CreateSessionRequest struct {
+	Kind        string `json:"kind,omitempty"`
 	Title       string `json:"title"`       // Session title (optional)
 	Description string `json:"description"` // Session description (optional)
 }
 
 // Session session information
 type Session struct {
+	Kind        string `json:"kind"`
 	ID          string `json:"id"`
 	TenantID    uint64 `json:"tenant_id"`
 	Title       string `json:"title"`
@@ -97,11 +99,21 @@ func (c *Client) GetSession(ctx context.Context, sessionID string) (*Session, er
 	return &response.Data, nil
 }
 
-// GetSessionsByTenant gets all sessions for a tenant
-func (c *Client) GetSessionsByTenant(ctx context.Context, page int, pageSize int) ([]Session, int, error) {
+// SessionListOptions keeps assistant history opt-in for existing callers.
+type SessionListOptions struct {
+	Kind string
+}
+
+// GetSessionsByTenant gets normal sessions unless an explicit kind is requested.
+func (c *Client) GetSessionsByTenant(
+	ctx context.Context, page int, pageSize int, opts ...SessionListOptions,
+) ([]Session, int, error) {
 	queryParams := url.Values{}
 	queryParams.Add("page", strconv.Itoa(page))
 	queryParams.Add("page_size", strconv.Itoa(pageSize))
+	if len(opts) > 0 {
+		queryParams.Set("kind", opts[0].Kind)
+	}
 	resp, err := c.doRequest(ctx, http.MethodGet, "/api/v1/sessions", nil, queryParams)
 	if err != nil {
 		return nil, 0, err
@@ -166,6 +178,67 @@ func (c *Client) BatchDeleteSessions(ctx context.Context, sessionIDs []string) e
 	return parseResponse(resp, &response)
 }
 
+// SessionSecretStatus reports that a session secret is set. The API never
+// returns the value itself.
+type SessionSecretStatus struct {
+	Configured bool       `json:"configured"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+}
+
+// SetSessionSecret creates or replaces a write-only secret of a session the
+// caller owns. MCP services whose auth_config.dynamic_headers map name receive
+// the value as a request header on tool calls. Only map trusted services.
+// expiresAt is optional and must be in the future.
+func (c *Client) SetSessionSecret(
+	ctx context.Context, sessionID, name, secret string, expiresAt *time.Time,
+) (*SessionSecretStatus, error) {
+	body := struct {
+		Secret    string     `json:"secret"`
+		ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	}{Secret: secret, ExpiresAt: expiresAt}
+	resp, err := c.doRequest(ctx, http.MethodPut, sessionSecretPath(sessionID, name), body, nil)
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Data SessionSecretStatus `json:"data"`
+	}
+	if err := parseResponse(resp, &response); err != nil {
+		return nil, err
+	}
+	return &response.Data, nil
+}
+
+// DeleteSessionSecret removes a session secret.
+func (c *Client) DeleteSessionSecret(ctx context.Context, sessionID, name string) error {
+	resp, err := c.doRequest(ctx, http.MethodDelete, sessionSecretPath(sessionID, name), nil, nil)
+	if err != nil {
+		return err
+	}
+	return parseResponse(resp, nil)
+}
+
+// ListSessionSecrets lists unexpired, decryptable secrets by name, without values.
+func (c *Client) ListSessionSecrets(ctx context.Context, sessionID string) (map[string]SessionSecretStatus, error) {
+	path := fmt.Sprintf("/api/v1/sessions/%s/secrets", url.PathEscape(sessionID))
+	resp, err := c.doRequest(ctx, http.MethodGet, path, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var response struct {
+		Data map[string]SessionSecretStatus `json:"data"`
+	}
+	if err := parseResponse(resp, &response); err != nil {
+		return nil, err
+	}
+	return response.Data, nil
+}
+
+func sessionSecretPath(sessionID, name string) string {
+	return fmt.Sprintf("/api/v1/sessions/%s/secrets/%s", url.PathEscape(sessionID), url.PathEscape(name))
+}
+
 // GenerateTitleRequest title generation request
 type GenerateTitleRequest struct {
 	Messages []Message `json:"messages"`
@@ -218,6 +291,26 @@ type QuestionOrigin struct {
 	KnowledgeID     string `json:"knowledge_id,omitempty"`
 }
 
+// PageContext identifies the open page. Knowledge-base resources must be in
+// the retrieval scope; agents must be visible in the current tenant.
+type PageContext struct {
+	Page         string         `json:"page,omitempty"`
+	Section      string         `json:"section,omitempty"`
+	ModelID      string         `json:"model_id,omitempty"`
+	MCPServiceID string         `json:"mcp_service_id,omitempty"`
+	SessionID    string         `json:"session_id,omitempty"`
+	MessageID    string         `json:"message_id,omitempty"`
+	Title        string         `json:"title,omitempty"`
+	View         string         `json:"view,omitempty"`
+	Selection    *PageSelection `json:"selection,omitempty"`
+
+	AgentID         string   `json:"agent_id,omitempty"`
+	KnowledgeBaseID string   `json:"knowledge_base_id,omitempty"`
+	KnowledgeID     string   `json:"knowledge_id,omitempty"`
+	WikiSlug        string   `json:"wiki_slug,omitempty"`
+	WikiIssueIDs    []string `json:"wiki_issue_ids,omitempty"` // At most 20 are kept
+}
+
 // KnowledgeQARequest knowledge Q&A request
 type KnowledgeQARequest struct {
 	Query            string            `json:"query"`                     // Query text for knowledge base search
@@ -263,6 +356,8 @@ const (
 
 // StreamResponse streaming response
 type StreamResponse struct {
+	Usage *TokenUsage `json:"usage,omitempty"`
+
 	ID                  string                 `json:"id"`                             // Unique identifier
 	ResponseType        ResponseType           `json:"response_type"`                  // Response type
 	Content             string                 `json:"content"`                        // Current content fragment
@@ -276,6 +371,7 @@ type StreamResponse struct {
 
 // KnowledgeQAStream knowledge Q&A streaming API.
 // Pass ResourceURLOptions to receive public HTTP(S) file URLs in the stream.
+// An unfinished SSE data frame at EOF returns an error wrapping io.ErrUnexpectedEOF.
 func (c *Client) KnowledgeQAStream(
 	ctx context.Context,
 	sessionID string,
@@ -299,8 +395,7 @@ func (c *Client) KnowledgeQAStream(
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		err := newAPIError(resp.StatusCode, body)
+		err := newAPIError(resp.StatusCode, readErrorBody(resp.Body))
 		debugLogger.Debug("request_error_status", "error", err)
 		return err
 	}
@@ -309,6 +404,7 @@ func (c *Client) KnowledgeQAStream(
 
 	// Use bufio to read SSE data line by line
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Split(newSSELineSplitter())
 	// Default 64KiB per-line cap truncates large SSE data lines (the
 	// references event bundles chunk contents that can reach hundreds of
 	// KiB). Raise the cap so those lines parse instead of erroring with
@@ -324,10 +420,12 @@ func (c *Client) KnowledgeQAStream(
 
 		// Empty line indicates the end of an event
 		if line == "" {
-			if dataBuffer != "" {
-				debugLogger.Debug("sse_data_processing", "data", dataBuffer, "event_type", eventType)
+			// A bare `data:` frame carries no payload; skip it rather than
+			// failing the stream on an empty JSON document.
+			if data := completeSSEData(dataBuffer); data != "" {
+				debugLogger.Debug("sse_data_processing", "data", data, "event_type", eventType)
 				var streamResponse StreamResponse
-				if err := json.Unmarshal([]byte(dataBuffer), &streamResponse); err != nil {
+				if err := json.Unmarshal([]byte(data), &streamResponse); err != nil {
 					debugLogger.Debug("sse_parse_failed", "error", err)
 					return fmt.Errorf("failed to parse SSE data: %w", err)
 				}
@@ -342,9 +440,9 @@ func (c *Client) KnowledgeQAStream(
 				if streamResponse.ResponseType == ResponseTypeError && streamResponse.Done {
 					return NewSSEStreamError(streamResponse.Content)
 				}
-				dataBuffer = ""
-				eventType = ""
 			}
+			dataBuffer = ""
+			eventType = ""
 			continue
 		}
 
@@ -356,7 +454,7 @@ func (c *Client) KnowledgeQAStream(
 
 		// Process lines with data: prefix
 		if strings.HasPrefix(line, "data:") {
-			dataBuffer = line[5:] // Remove "data:" prefix
+			dataBuffer = appendSSEDataLine(dataBuffer, line)
 		}
 	}
 
@@ -365,12 +463,16 @@ func (c *Client) KnowledgeQAStream(
 		return fmt.Errorf("failed to read SSE stream: %w", err)
 	}
 
+	if err := incompleteSSEDataError(dataBuffer); err != nil {
+		return err
+	}
 	debugLogger.Debug("knowledge_qa_stream_completed", "message_count", messageCount)
 	return nil
 }
 
 // ContinueStream continues to receive an active stream for a session.
 // Pass ResourceURLOptions to receive public HTTP(S) file URLs in the stream.
+// An unfinished SSE data frame at EOF returns an error wrapping io.ErrUnexpectedEOF.
 func (c *Client) ContinueStream(
 	ctx context.Context,
 	sessionID string,
@@ -393,12 +495,12 @@ func (c *Client) ContinueStream(
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		return newAPIError(resp.StatusCode, body)
+		return newAPIError(resp.StatusCode, readErrorBody(resp.Body))
 	}
 
 	// Use bufio to read SSE data line by line
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Split(newSSELineSplitter())
 	// See KnowledgeQAStream: raise the per-line cap so large SSE data lines
 	// (references event) parse instead of erroring with "token too long".
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -410,9 +512,10 @@ func (c *Client) ContinueStream(
 
 		// Empty line indicates the end of an event
 		if line == "" {
-			if dataBuffer != "" && eventType == "message" {
+			// An absent or empty event field defaults to "message" in SSE.
+			if data := completeSSEData(dataBuffer); data != "" && (eventType == "" || eventType == "message") {
 				var streamResponse StreamResponse
-				if err := json.Unmarshal([]byte(dataBuffer), &streamResponse); err != nil {
+				if err := json.Unmarshal([]byte(data), &streamResponse); err != nil {
 					return fmt.Errorf("failed to parse SSE data: %w", err)
 				}
 
@@ -422,20 +525,21 @@ func (c *Client) ContinueStream(
 				if streamResponse.ResponseType == ResponseTypeError && streamResponse.Done {
 					return NewSSEStreamError(streamResponse.Content)
 				}
-				dataBuffer = ""
-				eventType = ""
 			}
+			dataBuffer = ""
+			eventType = ""
 			continue
 		}
 
-		// Process lines with event: prefix
-		if strings.HasPrefix(line, "event:") {
-			eventType = line[6:] // Remove "event:" prefix
+		// Process the event field, including an empty colonless field.
+		if line == "event" || strings.HasPrefix(line, "event:") {
+			_, value, _ := strings.Cut(line, ":") // A colonless field has an empty value.
+			eventType = strings.TrimPrefix(value, " ")
 		}
 
 		// Process lines with data: prefix
 		if strings.HasPrefix(line, "data:") {
-			dataBuffer = line[5:] // Remove "data:" prefix
+			dataBuffer = appendSSEDataLine(dataBuffer, line)
 		}
 	}
 
@@ -443,7 +547,7 @@ func (c *Client) ContinueStream(
 		return fmt.Errorf("failed to read SSE stream: %w", err)
 	}
 
-	return nil
+	return incompleteSSEDataError(dataBuffer)
 }
 
 // StopSession stops the generation for a specific assistant message under a session.
@@ -479,12 +583,22 @@ type SearchKnowledgeRequest struct {
 	KnowledgeIDs     []string        `json:"knowledge_ids,omitempty"`      // Specific knowledge (file) IDs
 	TagIDs           []string        `json:"tag_ids,omitempty"`            // Tag IDs for filtering within a single KB
 	MentionedItems   []MentionedItem `json:"mentioned_items,omitempty"`    // Optional scoped tag mentions
+
+	// Optional overrides of the tenant retrieval config.
+	VectorThreshold      *float64       `json:"vector_threshold,omitempty"`       // Minimum vector similarity
+	KeywordThreshold     *float64       `json:"keyword_threshold,omitempty"`      // Minimum keyword score
+	MatchCount           int            `json:"match_count,omitempty"`            // Number of results to return
+	DisableKeywordsMatch bool           `json:"disable_keywords_match,omitempty"` // Vector recall only
+	DisableVectorMatch   bool           `json:"disable_vector_match,omitempty"`   // Keyword recall only
+	Rerank               *RerankOptions `json:"rerank,omitempty"`                 // Rerank override
 }
 
 // SearchKnowledgeResponse search results response
 type SearchKnowledgeResponse struct {
 	Success bool            `json:"success"`
 	Data    []*SearchResult `json:"data"`
+	// Meta reports what the rerank stage did.
+	Meta *RetrievalMeta `json:"meta,omitempty"`
 }
 
 // SearchKnowledge performs knowledge base search without LLM summarization.
@@ -494,6 +608,20 @@ func (c *Client) SearchKnowledge(
 	request *SearchKnowledgeRequest,
 	opts ...ResourceURLOptions,
 ) ([]*SearchResult, error) {
+	response, err := c.SearchKnowledgeDetailed(ctx, request, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return response.Data, nil
+}
+
+// SearchKnowledgeDetailed performs knowledge base search and returns the
+// whole response, including the rerank diagnostics in Meta.
+func (c *Client) SearchKnowledgeDetailed(
+	ctx context.Context,
+	request *SearchKnowledgeRequest,
+	opts ...ResourceURLOptions,
+) (*SearchKnowledgeResponse, error) {
 	debugLogger.Debug("search_knowledge_start",
 		"knowledge_base_ids", request.KnowledgeBaseIDs,
 		"knowledge_ids", request.KnowledgeIDs,
@@ -513,8 +641,7 @@ func (c *Client) SearchKnowledge(
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		err := newAPIError(resp.StatusCode, body)
+		err := newAPIError(resp.StatusCode, readErrorBody(resp.Body))
 		debugLogger.Debug("request_error_status", "error", err)
 		return nil, err
 	}
@@ -526,5 +653,14 @@ func (c *Client) SearchKnowledge(
 	}
 
 	debugLogger.Debug("search_knowledge_completed", "result_count", len(response.Data))
-	return response.Data, nil
+	return &response, nil
+}
+
+// PageSelection describes the location supplied by the API.
+type PageSelection struct {
+	Text      string `json:"text"`
+	Field     string `json:"field,omitempty"`      // the field's label
+	Ref       string `json:"ref,omitempty"`        // the field's read_page ref
+	StartLine int    `json:"start_line,omitempty"` // 1-based, multi-line fields only
+	EndLine   int    `json:"end_line,omitempty"`
 }

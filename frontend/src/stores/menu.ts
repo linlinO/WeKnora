@@ -34,6 +34,8 @@ export const useMenuStore = defineStore('menuStore', () => {
     // Artifacts only exist where skills run in a sandbox.
     { title: '', titleKey: 'menu.artifacts', icon: 'artifact', path: 'artifacts', requiredCapability: 'settings.sandbox' },
     { title: '', titleKey: 'menu.agents', icon: 'agent', path: 'agents', requiredCapability: 'agents' },
+    { title: '', titleKey: 'menu.automations', icon: 'automation', path: 'automations' },
+    { title: '', titleKey: 'toolbox.title', icon: 'toolbox', path: 'toolbox' },
     { title: '', titleKey: 'menu.organizations', icon: 'organization', path: 'organizations', requiredCapability: 'organizations' },
     { title: '回答反馈', icon: 'feedback', path: 'answer-feedback' },
     { title: '问答统计', icon: 'insights', path: 'qa-insights' },
@@ -61,10 +63,15 @@ export const useMenuStore = defineStore('menuStore', () => {
   applyMenuTranslations()
 
   watch(
-    () => i18n.global.locale.value,
+    () => [
+      i18n.global.locale.value,
+      i18n.global.messages?.value?.[
+        i18n.global.locale.value as keyof typeof i18n.global.messages.value
+      ],
+    ],
     () => {
       applyMenuTranslations()
-    }
+    },
   )
 
   const liteHiddenPaths = new Set(['logout', 'organizations'])

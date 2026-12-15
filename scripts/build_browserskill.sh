@@ -34,15 +34,6 @@ trap 'rm -rf "$build_dir"' EXIT
 
 git clone --no-checkout https://github.com/Tencent/BrowserSkill.git "$build_dir/source"
 git -C "$build_dir/source" checkout --detach "$source_commit"
-for patch in "$repo_root"/patches/browserskill/*.patch; do
-  # A release can already contain a downstream fix. In that case applying
-  # the historical patch is unnecessary and must not block the image build.
-  if git -C "$build_dir/source" apply --check "$patch"; then
-    git -C "$build_dir/source" apply "$patch"
-  else
-    echo "Skipping already-applied or obsolete BrowserSkill patch: $(basename "$patch")"
-  fi
-done
 (
   cd "$build_dir/source"
   npx --yes pnpm@10.17.0 install --frozen-lockfile
@@ -51,8 +42,7 @@ done
 cp "$build_dir/source/apps/extension/dist/browser-skillextension-${extension_version}-chrome.zip" "$output_dir/browser-skill-weknora-${extension_version}.zip"
 cp "$build_dir/source/LICENSE" "$output_dir/BrowserSkill-LICENSE"
 
-# Build the daemon from the same source and apply our navigation-response
-# deadline fix; published CLI binaries do not include this downstream patch.
+# Build the daemon from the same pinned source as the bundled extension.
 cargo_target_dir="${CARGO_TARGET_DIR:-$build_dir/target}"
 mkdir -p "$cargo_target_dir"
 cargo_target_dir="$(cd "$cargo_target_dir" && pwd)"
