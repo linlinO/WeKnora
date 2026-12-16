@@ -184,17 +184,17 @@ func (s *sessionService) AgentQA(
 		// the agent. If a Wiki-only agent doesn't need reranking,
 		// agentRequiresRerankModel() below already lets it pass.
 		rerankModelID := req.CustomAgent.Config.RerankModelID
-		if rerankModelID == "" && types.UsesWorkspaceModelFallback(req.CustomAgent) {
-			// Nobody can set a rerank model on an internal agent, so it takes
-			// the workspace's; search_knowledge keeps retrieval order without one.
+		if rerankModelID == "" && (types.UsesWorkspaceModelFallback(req.CustomAgent) || opsinspect.NormalizeOpsMode(req.CustomAgent.Config.OpsMode) != opsinspect.OpsModeNone) {
+			// Internal agents and ops-mode agents fall back to any workspace rerank
+			// model, or keep raw retrieval order when the workspace has none.
 			models, listErr := s.modelService.ListModels(ctx)
 			if listErr != nil {
-				logger.Warnf(ctx, "Failed to list models for internal agent %s rerank fallback: %v",
+				logger.Warnf(ctx, "Failed to list models for agent %s rerank fallback: %v",
 					req.CustomAgent.ID, listErr)
 			}
 			rerankModelID = pickWorkspaceRerankModelID(models)
 			if rerankModelID == "" {
-				logger.Infof(ctx, "No rerank model in the workspace, internal agent %s searches without reranking",
+				logger.Infof(ctx, "No rerank model in the workspace, agent %s searches without reranking",
 					req.CustomAgent.ID)
 			}
 		} else if rerankModelID == "" {
