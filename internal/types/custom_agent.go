@@ -158,6 +158,10 @@ type CustomAgentConfig struct {
 	// ===== Basic Settings =====
 	// Agent mode: "quick-answer" for RAG mode, "smart-reasoning" for ReAct agent mode
 	AgentMode string `yaml:"agent_mode" json:"agent_mode" extensions:"x-agent"`
+	// OpsMode enables WeCom ops-inspection workflow gating for this agent:
+	// "" (disabled), "qa_only" (requires ONES info + group context, natural KB QA),
+	// "remote_debug" (requires ONES + NPC info + group context, KB + read-only SSH + KB conflict reporting).
+	OpsMode string `yaml:"ops_mode,omitempty" json:"ops_mode,omitempty" extensions:"x-agent"`
 	// AgentType is a preset category under smart-reasoning mode that pre-fills
 	// system prompt, allowed tools and recommended KB compatibility.
 	// Valid values: "rag-qa", "wiki-qa", "hybrid-rag-wiki", "custom".
@@ -678,7 +682,7 @@ func (a *CustomAgent) EnsureDefaults() {
 
 // IsAgentMode returns true if this agent uses ReAct agent mode
 func (a *CustomAgent) IsAgentMode() bool {
-	return a.Config.AgentMode == AgentModeSmartReasoning
+	return a.Config.AgentMode == AgentModeSmartReasoning || a.Config.OpsMode == "remote_debug"
 }
 
 // SuggestedQuestion 推荐问题

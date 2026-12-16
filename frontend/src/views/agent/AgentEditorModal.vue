@@ -79,6 +79,29 @@
             </div>
           </div>
 
+          <!-- 运维群排查模式（企业微信群 ONES/NPC 协同） -->
+          <div v-if="!isBuiltinAgent" class="setting-row">
+            <div class="setting-info">
+              <label>运维群排查模式</label>
+              <p class="desc">
+                {{
+                  opsMode === 'remote_debug'
+                    ? '远程只读 Debug：要求企微群提供 ONES 项目/单号 + NPC 地址，自动共享群上下文与本地目录，同时具备知识库检索、只读 SSH 排查与知识库冲突反馈能力。'
+                    : opsMode === 'qa_only'
+                      ? '纯知识库问答：要求企微群提供 ONES 项目/单号，与同群远程机器人共享上下文与本地目录，自然回应知识库内容，不暴露 SSH 工具。'
+                      : '关闭：普通智能体模式，不启用企微群 ONES/NPC 门禁与本地工单目录持久化。'
+                }}
+              </p>
+            </div>
+            <div class="setting-control">
+              <t-radio-group v-model="opsMode">
+                <t-radio-button value="">关闭</t-radio-button>
+                <t-radio-button value="qa_only">纯知识库问答</t-radio-button>
+                <t-radio-button value="remote_debug">远程只读 Debug</t-radio-button>
+              </t-radio-group>
+            </div>
+          </div>
+
           <!-- 智能体类型（仅智能推理模式下显示） -->
           <div v-if="isAgentMode && agentTypePresets.length > 0" class="setting-row setting-row--emphasize"
             data-guide="agent-create-agent-type">
@@ -2912,6 +2935,7 @@ const defaultFormData = {
   config: {
     // 基础设置
     agent_mode: 'smart-reasoning' as 'quick-answer' | 'smart-reasoning',
+    ops_mode: '' as '' | 'qa_only' | 'remote_debug',
     system_prompt: '',
     context_template: '',
     // 模型设置
@@ -3069,6 +3093,16 @@ const applyDefaultModelsIfEmpty = () => {
 const agentMode = computed({
   get: () => formData.value.config.agent_mode,
   set: (val: 'quick-answer' | 'smart-reasoning') => { formData.value.config.agent_mode = val; }
+});
+
+const opsMode = computed({
+  get: () => (formData.value.config.ops_mode || '') as '' | 'qa_only' | 'remote_debug',
+  set: (val: '' | 'qa_only' | 'remote_debug') => {
+    formData.value.config.ops_mode = val;
+    if (val === 'remote_debug') {
+      formData.value.config.agent_mode = 'smart-reasoning';
+    }
+  },
 });
 
 const isAgentMode = computed(() => agentMode.value === 'smart-reasoning');

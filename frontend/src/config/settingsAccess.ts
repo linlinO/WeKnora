@@ -37,6 +37,7 @@ export const SETTINGS_SECTION_MIN_ROLE: Record<string, SettingsRoleKey> = {
   // values stay on the Admin+ skills page.
   envvars: 'viewer',
   'answer-feedback': 'admin',
+  'ops-inspect': 'admin',
 }
 
 /**

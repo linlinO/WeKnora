@@ -34,6 +34,7 @@ export interface QuestionSuggestionConfig {
 export interface CustomAgentConfig {
   // ===== 基础设置 =====
   agent_mode?: 'quick-answer' | 'smart-reasoning';  // 运行模式：quick-answer=RAG模式, smart-reasoning=ReAct Agent模式
+  ops_mode?: '' | 'qa_only' | 'remote_debug';       // 运维群排查模式：""=关闭, "qa_only"=纯知识库问答(需ONES), "remote_debug"=远程只读Debug(需ONES+NPC)
   // 智能推理模式下的类型预设，用于一键应用"系统提示词 + 工具 + KB 兼容性"组合
   // 仅在 agent_mode === 'smart-reasoning' 时生效；quick-answer 模式忽略
   agent_type?: AgentType;
@@ -356,7 +357,7 @@ export interface IMChannel {
   mode: 'webhook' | 'websocket' | 'longpoll';
   output_mode: 'stream' | 'full';
   locale?: '' | 'zh-CN' | 'zh-TW' | 'en-US' | 'ko-KR' | 'ja-JP' | 'ru-RU';
-  session_mode?: 'user' | 'thread';
+  session_mode?: 'user' | 'thread' | 'group';
   knowledge_base_id?: string;
   credentials: Record<string, any>;
   created_at?: string;

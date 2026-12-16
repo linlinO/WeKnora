@@ -17,6 +17,7 @@ type PipelineRequest struct {
 
 	// Knowledge base retrieval parameters
 	KnowledgeOnly    bool          `json:"knowledge_only"`
+	OpsMode          string        `json:"-"`
 	KnowledgeBaseIDs []string      `json:"knowledge_base_ids"`
 	KnowledgeIDs     []string      `json:"knowledge_ids,omitempty"`
 	SearchTargets    SearchTargets `json:"-"`

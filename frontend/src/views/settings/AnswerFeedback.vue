@@ -13,7 +13,7 @@
       <form class="feedback-filters" aria-label="反馈筛选" @submit.prevent="search">
         <label class="question-filter">用户问题<t-input v-model="draft.keyword" placeholder="搜索问题关键词" clearable aria-label="用户问题关键词" /></label>
         <label>反馈类型<t-select v-model="draft.rating" aria-label="反馈类型"><t-option value="all" label="全部评价" /><t-option value="not_useful" label="无用" /><t-option value="useful" label="有用" /></t-select></label>
-        <label>来源<t-select v-model="draft.source" aria-label="来源"><t-option value="" label="全部来源" /><t-option value="web" label="Web" /><t-option value="wecom" label="企业微信" /></t-select></label>
+        <label>来源<t-select v-model="draft.source" aria-label="来源"><t-option value="" label="全部来源" /><t-option value="web" label="Web" /><t-option value="wecom" label="企业微信" /><t-option value="ops_conflict" label="运维排查冲突" /></t-select></label>
         <label class="reporter-filter">反馈人<t-input v-model="draft.reporter" placeholder="姓名或 ID" clearable aria-label="反馈人" /></label>
         <label class="date-filter">反馈时间<t-date-range-picker v-model="dateRange" :placeholder="['开始日期', '结束日期']" clearable format="YYYY-MM-DD" value-type="YYYY-MM-DD" :presets="datePresets" :popup-props="{ attach: 'body' }" /></label>
         <div class="filter-actions"><t-button type="submit">查询</t-button><t-button variant="outline" @click="resetFilters">重置</t-button></div>
@@ -26,7 +26,7 @@
         <template #reporter="{ row }">{{ row.user_name || row.user_id || '未备注姓名' }}</template>
         <template #rating="{ row }"><t-tag :theme="row.rating === 'useful' ? 'success' : 'warning'" variant="light">{{ row.source === 'admin_review' ? '主动审核' : row.rating === 'useful' ? '有用' : row.rating === 'not_useful' ? '无用' : '已撤回' }}</t-tag></template>
         <template #question="{ row }">{{ row.question }}</template>
-        <template #source="{ row }">{{ row.source === 'admin_review' ? '管理员审核' : row.source === 'wecom' ? '企业微信' : 'Web' }}</template>
+        <template #source="{ row }">{{ row.source === 'admin_review' ? '管理员审核' : row.source === 'ops_conflict' ? '运维排查冲突' : row.source === 'wecom' ? '企业微信' : 'Web' }}</template>
         <template #status="{ row }"><t-tag variant="light">{{ feedbackStatuses.find(item => item.value === row.status)?.label || row.status }}</t-tag></template>
         <template #operation="{ row }"><t-button variant="text" theme="primary" size="small" @click="openDetail(row.id)">{{ ['pending', 'correcting'].includes(row.status) ? '处理' : '查看' }}</t-button></template>
         <template #empty><t-empty description="当前筛选条件下暂无反馈" /></template>

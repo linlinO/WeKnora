@@ -17,6 +17,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/models/rerank"
 	modelruntime "github.com/Tencent/WeKnora/internal/models/runtime"
+	"github.com/Tencent/WeKnora/internal/opsinspect"
 	"github.com/Tencent/WeKnora/internal/types"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
 )
@@ -341,9 +342,19 @@ func (s *sessionService) AgentQA(
 	}
 
 	engine.SetRunMode(req.Mode)
-	if req.RunNote != "" {
+	runNote := strings.TrimSpace(req.RunNote)
+	if tc := opsinspect.TurnContextFromContext(ctx); tc != nil {
+		if opsPrompt := strings.TrimSpace(opsinspect.BuildSystemPrompt(tc)); opsPrompt != "" {
+			if runNote != "" {
+				runNote += "\n\n" + opsPrompt
+			} else {
+				runNote = opsPrompt
+			}
+		}
+	}
+	if runNote != "" {
 		if noted, ok := engine.(interface{ SetRunNote(string) }); ok {
-			noted.SetRunNote(req.RunNote)
+			noted.SetRunNote(runNote)
 		}
 	}
 	collaborating := false
@@ -538,6 +549,7 @@ func (s *sessionService) buildAgentConfig(
 		LLMCallTimeout:                customAgent.Config.LLMCallTimeout,
 		MaxCompletionTokens:           customAgent.Config.MaxCompletionTokens,
 		RetainRetrievalHistory:        customAgent.Config.RetainRetrievalHistory,
+		OpsMode:                       opsinspect.NormalizeOpsMode(customAgent.Config.OpsMode),
 		SharedAgentReadOnly:           req.SharedAgentReadOnly,
 		AssistantAccess:               types.CapAccessLevel(req.AssistantAccess, customAgent.Config.AccessLevel),
 		// The model is always told it may call tools in parallel; without
@@ -601,6 +613,14 @@ func (s *sessionService) buildAgentConfig(
 
 	// An unset list selects the default tools; an empty one means none.
 	agentConfig.AllowedTools = tools.EffectiveAllowedTools(customAgent.Config.AllowedTools)
+	// Remote debug agents always retain KB retrieval tools alongside their SSH tools when KB scope exists.
+	if agentConfig.OpsMode == opsinspect.OpsModeRemoteDebug && customAgent.Config.KBSelectionMode != "none" {
+		for _, kbTool := range []string{tools.ToolSearchKnowledge, tools.ToolReadDocument, tools.ToolListDocuments} {
+			if !slices.Contains(agentConfig.AllowedTools, kbTool) {
+				agentConfig.AllowedTools = append(agentConfig.AllowedTools, kbTool)
+			}
+		}
+	}
 	// Apply per-turn @Skill / @MCP scope. Each helper narrows the agent's
 	// whitelist to the mentioned items and records the pinned set used for the
 	// <must_use> hint, keeping all scope logic in one place per resource type.

@@ -26,6 +26,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/mcp"
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/models/rerank"
+	"github.com/Tencent/WeKnora/internal/opsinspect"
 	"github.com/Tencent/WeKnora/internal/productdocs"
 	"github.com/Tencent/WeKnora/internal/sandbox"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -241,6 +242,13 @@ type agentService struct {
 	// mcpRevalidator re-lists saved MCP tool directories that may be out of
 	// date. It is shared by every agent engine so its cooldown spans turns.
 	mcpRevalidator *tools.MCPDirectoryRevalidator
+
+	opsInspectService *opsinspect.Service
+}
+
+// SetOpsInspectService injects the ops-inspection service used by remote_debug agents.
+func (s *agentService) SetOpsInspectService(svc *opsinspect.Service) {
+	s.opsInspectService = svc
 }
 
 // shellJobSource is the part of *ShellJobService the agent asks about
@@ -374,6 +382,7 @@ func (s *agentService) CreateAgentEngine(
 	s.registerMCPTools(ctx, toolRegistry, config)
 	s.registerOperationTools(ctx, toolRegistry, config)
 	registerProductDocTools(ctx, toolRegistry, config)
+	s.registerOpsInspectTools(ctx, toolRegistry, config)
 
 	// Register the shell first: file discovery needs a separate tool only
 	// when no shell is available. File access still follows the sandbox

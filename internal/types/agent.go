@@ -185,6 +185,8 @@ type AgentConfig struct {
 	// AssistantName is what the workspace calls the assistant; empty keeps
 	// the system prompt's. Runtime only.
 	AssistantName string `json:"-"`
+	// OpsMode mirrors CustomAgentConfig.OpsMode ("", "qa_only", "remote_debug") at runtime.
+	OpsMode string `json:"-"`
 	// ProductDocs grants the bundled WeKnora documentation tools (runtime only).
 	ProductDocs bool `json:"-"`
 	// WritableKBIDs are the SearchTargets KBs this caller may modify (its own

@@ -33,6 +33,9 @@ const (
 	SessionModeUser SessionMode = "user"
 	// SessionModeThread resolves sessions by (platform, thread_id, chat_id, tenant_id).
 	SessionModeThread SessionMode = "thread"
+	// SessionModeGroup shares one session across all users in the same group chat
+	// keyed by (platform, chat_id, tenant_id, agent_id).
+	SessionModeGroup SessionMode = "group"
 )
 
 // MessageType identifies the kind of IM message.

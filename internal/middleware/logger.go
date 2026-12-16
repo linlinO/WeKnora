@@ -205,6 +205,7 @@ func skipsBodyLogging(path string) bool {
 			(strings.Contains(path, "/secrets/") || strings.HasSuffix(path, "/secrets"))) ||
 		strings.HasPrefix(path, "/api/v1/admin/memory/") ||
 		strings.HasPrefix(path, "/api/v1/admin/employee-memory/") ||
+		strings.HasPrefix(path, "/api/v1/admin/ops-inspect/") ||
 		strings.HasPrefix(path, "/api/v1/memory/") || path == "/api/v1/memory"
 }
 

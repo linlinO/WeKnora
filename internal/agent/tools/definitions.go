@@ -92,6 +92,10 @@ const (
 	ToolWikiFlagIssue   = "wiki_flag_issue"
 	ToolWikiReadIssue   = "wiki_read_issue"
 	ToolWikiUpdateIssue = "wiki_update_issue"
+	// Ops inspection tools (registered automatically when CustomAgentConfig.OpsMode == "remote_debug")
+	ToolOpsPreflightTriage  = "ops_preflight_triage"
+	ToolOpsReadonlySSH      = "ops_readonly_ssh"
+	ToolOpsReportKBConflict = "ops_report_kb_conflict"
 )
 
 // Tool groups the agent editor sections its checkboxes by.

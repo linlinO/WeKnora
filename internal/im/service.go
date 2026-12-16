@@ -27,6 +27,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/infrastructure/docparser"
 	"github.com/Tencent/WeKnora/internal/logger"
 	mcppkg "github.com/Tencent/WeKnora/internal/mcp"
+	"github.com/Tencent/WeKnora/internal/opsinspect"
 	"github.com/Tencent/WeKnora/internal/qainsights"
 	"github.com/Tencent/WeKnora/internal/ratelimit"
 	"github.com/Tencent/WeKnora/internal/storageurl"
@@ -306,6 +307,7 @@ type inflightEntry struct {
 type Service struct {
 	memoryService  interfaces.MemoryService
 	insights       *qainsights.Service
+	opsInspect     *opsinspect.Service
 	memoryClear    sync.Map
 	db             *gorm.DB
 	sessionService interfaces.SessionService
@@ -1850,13 +1852,7 @@ func (s *Service) HandleMessage(ctx context.Context, msg *IncomingMessage, chann
 		return fmt.Errorf("IM sender identity is missing")
 	}
 
-	// 2. Resolve or create a WeKnora session
-	channelSession, err := s.resolveSession(sessionCtx, msg, tenantID, agentID, channelID, channel.SessionMode)
-	if err != nil {
-		return fmt.Errorf("resolve session: %w", err)
-	}
-
-	// 3. Resolve custom agent (optional)
+	// 2. Resolve custom agent (optional)
 	var customAgent *types.CustomAgent
 	if agentID != "" {
 		agent, err := s.agentService.GetAgentByID(sessionCtx, agentID)
@@ -1865,6 +1861,30 @@ func (s *Service) HandleMessage(ctx context.Context, msg *IncomingMessage, chann
 		} else {
 			customAgent = agent
 		}
+	}
+
+	// Early DM interception for ops-mode bots so private chats do not create dirty sessions.
+	if isOpsAgent(customAgent) && (msg.ChatType != ChatTypeGroup || strings.TrimSpace(msg.ChatID) == "") {
+		if _, handled, gateErr := s.handleOpsInspectGate(sessionCtx, msg, adapter, channel, "", customAgent); handled {
+			return gateErr
+		}
+	}
+
+	// 3. Resolve or create a WeKnora session (ops-mode bots always share group sessions in group chats).
+	effectiveSessionMode := channel.SessionMode
+	if isOpsAgent(customAgent) && msg.ChatType == ChatTypeGroup {
+		effectiveSessionMode = string(SessionModeGroup)
+	}
+	channelSession, err := s.resolveSession(sessionCtx, msg, tenantID, agentID, channelID, effectiveSessionMode)
+	if err != nil {
+		return fmt.Errorf("resolve session: %w", err)
+	}
+
+	// Ops-inspection gating (ONES/NPC context parsing, manual ticket switch, /ops, /detail, /review, credential redaction).
+	if nextCtx, handled, gateErr := s.handleOpsInspectGate(sessionCtx, msg, adapter, channel, channelSession.SessionID, customAgent); handled {
+		return gateErr
+	} else {
+		sessionCtx = nextCtx
 	}
 
 	// ── Slash-command dispatch ──
@@ -1906,7 +1926,7 @@ func (s *Service) HandleMessage(ctx context.Context, msg *IncomingMessage, chann
 			if delErr := s.db.Delete(&ChannelSession{}, "id = ?", channelSession.ID).Error; delErr != nil {
 				logger.Warnf(ctx, "[IM] Failed to delete stale channel session %s: %v", channelSession.ID, delErr)
 			}
-			channelSession, err = s.resolveSession(sessionCtx, msg, tenantID, agentID, channelID, channel.SessionMode)
+			channelSession, err = s.resolveSession(sessionCtx, msg, tenantID, agentID, channelID, effectiveSessionMode)
 			if err != nil {
 				return fmt.Errorf("resolve session (retry): %w", err)
 			}
@@ -2052,7 +2072,7 @@ func (s *Service) executeQARequest(req *qaRequest) {
 		}
 		return
 	}
-	if req.channel.KnowledgeBaseID != "" && downloaded != nil {
+	if req.channel.KnowledgeBaseID != "" && downloaded != nil && !isOpsAgent(req.agent) {
 		go s.processDownloadedFileToKnowledgeBase(
 			context.WithoutCancel(ctx), req.channel, downloaded,
 		)
@@ -2332,6 +2352,8 @@ func (s *Service) resolveSession(ctx context.Context, msg *IncomingMessage, tena
 	switch SessionMode(sessionMode) {
 	case SessionModeThread:
 		return s.resolveThreadSession(ctx, msg, tenantID, agentID, imChannelID)
+	case SessionModeGroup:
+		return s.resolveGroupSession(ctx, msg, tenantID, agentID, imChannelID)
 	default: // SessionModeUser
 		return s.resolveUserSession(ctx, msg, tenantID, agentID, imChannelID)
 	}
@@ -3012,6 +3034,7 @@ loop:
 		finalDisplay = appendIMAuthNotice(finalDisplay, notice)
 		answer = appendIMAuthNotice(answer, notice)
 	}
+	s.recordOpsAssistantTurn(ctx, answer)
 
 	// Persist before exposing the completed reply so immediate feedback can resolve it.
 	assistantMsg.Content = answer
@@ -3268,6 +3291,7 @@ func (s *Service) runQA(ctx context.Context, session *types.Session, query strin
 	// Update assistant message with the full answer (including citation tags for web rendering).
 	assistantMsg.Content = answer
 	assistantMsg.IsCompleted = true
+	s.recordOpsAssistantTurn(ctx, answer)
 	assistantMsg.GenerationStatus = imGenerationStatus(qaError, assistantMsg.GenerationStatus)
 	if err := s.messageService.UpdateMessage(ctx, assistantMsg); err != nil {
 		logger.Warnf(ctx, "[IM] Failed to update assistant message: %v", err)

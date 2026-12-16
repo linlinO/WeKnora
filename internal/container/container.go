@@ -58,6 +58,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/service/sandboxalloc"
 	"github.com/Tencent/WeKnora/internal/browserskill"
 	"github.com/Tencent/WeKnora/internal/common"
+	"github.com/Tencent/WeKnora/internal/opsinspect"
 	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/database"
 	"github.com/Tencent/WeKnora/internal/datasource"
@@ -718,6 +719,8 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(handler.NewAnswerFeedbackHandler))
 	must(container.Provide(handler.NewKnowledgeEvolutionReplayHandler))
 	must(container.Provide(handler.NewMemoryAdminHandler))
+	must(container.Provide(opsinspect.NewService))
+	must(container.Provide(handler.NewOpsInspectHandler))
 	must(container.Provide(handler.NewTagHandler))
 	must(container.Provide(session.NewHandler))
 	must(container.Provide(handler.NewMessageHandler))
@@ -836,6 +839,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	// IM integration
 	logger.Debugf(ctx, "[Container] Registering IM integration...")
 	must(container.Provide(imPkg.NewService))
+	must(container.Invoke(wireOpsInspect))
 	must(container.Invoke(registerIMService))
 	must(container.Provide(handler.NewIMHandler))
 	must(container.Provide(handler.NewEmbedChannelHandler))
@@ -2224,6 +2228,15 @@ func registerIMService(imService *imPkg.Service, cleaner interfaces.ResourceClea
 		imService.Stop()
 		return nil
 	})
+}
+
+func wireOpsInspect(svc *opsinspect.Service, imService *imPkg.Service, agentSvc interfaces.AgentService) {
+	if imService != nil {
+		imService.SetOpsInspectService(svc)
+	}
+	if setter, ok := agentSvc.(interface{ SetOpsInspectService(*opsinspect.Service) }); ok {
+		setter.SetOpsInspectService(svc)
+	}
 }
 
 // initConnectorRegistry creates and populates the connector registry with all available connectors.

@@ -16,6 +16,7 @@ func TestValidateSessionMode(t *testing.T) {
 	}{
 		{"user mode", "user", false},
 		{"thread mode", "thread", false},
+		{"group mode", "group", false},
 		{"empty defaults to user in BeforeCreate", "", false},
 		{"invalid mode", "invalid", true},
 		{"random string", "foo", true},

@@ -186,6 +186,10 @@
           <AnswerFeedback />
         </div>
 
+        <div v-if="currentSection === 'ops-inspect'" class="section">
+          <OpsInspectSettings />
+        </div>
+
         <!-- 用户信息（账户基础信息：ID / 用户名 / 邮箱 / 注册时间）。
            用户的基本信息不该跟 owner 权限绑定。 -->
         <div v-if="currentSection === 'userprofile'" class="section">
@@ -250,6 +254,7 @@ import RuntimeQueues from '@/views/system/RuntimeQueues.vue'
 import PlatformAPIKeys from '@/views/system/PlatformAPIKeys.vue'
 import SystemAuditLog from '@/views/system/SystemAuditLog.vue'
 import AnswerFeedback from './AnswerFeedback.vue'
+import OpsInspectSettings from './OpsInspectSettings.vue'
 import IntegrationSettingsSection from '@/views/integrations/IntegrationSettingsSection.vue'
 import {
   INTEGRATION_PREVIEW_ITEMS,
@@ -385,6 +390,7 @@ const navItems = computed(() => {
     { key: 'chathistory', icon: 'chat', label: t('chatHistorySettings.title') },
     { key: 'defaults', icon: 'setting-1', label: t('defaultSettings.title') },
     { key: 'memory', icon: 'bulletpoint', label: t('memoryWorkspaceSettings.title') },
+    { key: 'ops-inspect', icon: 'terminal', label: '运维排查设置' },
     { key: 'vectorstore', icon: 'data-base', label: t('settings.vectorStoreEngine') },
     { key: 'parser', icon: 'file-search', label: t('settings.parserEngine') },
     { key: 'storage', icon: 'cloud', label: t('settings.storageEngine') },
@@ -429,7 +435,7 @@ const navGroups = computed<NavGroup[]>(() => {
     {
       key: 'workspace',
       label: t('settings.navGroups.workspace'),
-      items: pickItems(['tenant', 'members', 'defaults', 'chathistory', 'memory']),
+      items: pickItems(['tenant', 'members', 'defaults', 'chathistory', 'memory', 'ops-inspect']),
     },
     {
       key: 'models_runtime',

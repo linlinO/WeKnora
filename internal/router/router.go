@@ -101,6 +101,7 @@ type RouterParams struct {
 	WikiPageHandler              *handler.WikiPageHandler
 	MemoryHandler                *handler.MemoryHandler
 	MemoryAdminHandler           *handler.MemoryAdminHandler
+	OpsInspectHandler            *handler.OpsInspectHandler
 	QAInsightsHandler            *handler.QAInsightsHandler
 	AutomationHandler            *handler.AutomationHandler
 	HostSandbox                  service.HostSandboxManager
@@ -343,6 +344,7 @@ func NewRouter(params RouterParams) *gin.Engine {
 		RegisterWikiPageRoutes(v1, params.WikiPageHandler, rbacGuards)
 		RegisterMemoryRoutes(v1, params.MemoryHandler, rbacGuards)
 		RegisterMemoryAdminRoutes(v1, params.MemoryAdminHandler, rbacGuards)
+		RegisterOpsInspectRoutes(v1, params.OpsInspectHandler, rbacGuards)
 		RegisterQAInsightsRoutes(v1, params.QAInsightsHandler, rbacGuards)
 		RegisterAutomationRoutes(v1, params.AutomationHandler, rbacGuards)
 		RegisterChunkerDebugRoutes(v1, rbacGuards)
