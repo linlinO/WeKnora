@@ -521,7 +521,13 @@ func MissingFieldsForMode(mode string, ctx *OpsIncidentContext) []string {
 
 // BuildMissingPrompt generates the smart guidance card tailored to qa_only vs remote_debug.
 func BuildMissingPrompt(mode string, ctx *OpsIncidentContext, npcDocURL string) string {
-	missing := MissingFieldsForMode(mode, ctx)
+	return BuildMissingPromptForPolicy(ResolvePolicy(mode, nil), ctx, npcDocURL)
+}
+
+// BuildMissingPromptForPolicy generates the guidance card according to a ResolvedPolicy,
+// honoring per-agent required fields and optional custom MissingContextHint.
+func BuildMissingPromptForPolicy(policy ResolvedPolicy, ctx *OpsIncidentContext, npcDocURL string) string {
+	missing := policy.MissingFields(ctx)
 	if len(missing) == 0 {
 		return ""
 	}
@@ -541,7 +547,16 @@ func BuildMissingPrompt(mode string, ctx *OpsIncidentContext, npcDocURL string) 
 		recognizedBlock = "\n已识别并暂存的本群上下文：\n- " + strings.Join(recognized, "\n- ") + "\n"
 	}
 
-	if mode == OpsModeQAOnly {
+	if strings.TrimSpace(policy.MissingContextHint) != "" {
+		hint := strings.ReplaceAll(policy.MissingContextHint, "{{missing}}", strings.Join(missing, "、"))
+		hint = strings.ReplaceAll(hint, "{{npc_doc_url}}", npcDocURL)
+		if recognizedBlock != "" {
+			return hint + "\n" + strings.TrimSpace(recognizedBlock)
+		}
+		return hint
+	}
+
+	if !policy.RequireNPCEndpoint && !policy.EnableReadonlySSH {
 		return fmt.Sprintf(
 			"当前群会话还缺少 **%s**，暂时无法归属项目目录并启动持久化问答。%s\n"+
 				"请直接粘贴群里的 **ONES 建群通知**（或右键引用 ONES 通知并 `@机器人`），也可以按如下格式补充：\n\n"+
@@ -556,7 +571,7 @@ func BuildMissingPrompt(mode string, ctx *OpsIncidentContext, npcDocURL string) 
 	}
 
 	npcTip := ""
-	if ctx == nil || strings.TrimSpace(ctx.Endpoint) == "" {
+	if policy.RequireNPCEndpoint && (ctx == nil || strings.TrimSpace(ctx.Endpoint) == "") {
 		npcTip = fmt.Sprintf(
 			"\n**NPC 远程接入提示**：\n"+
 				"- 如现场尚未安装 NPC，请先按文档安装：%s\n"+
@@ -578,21 +593,27 @@ func BuildMissingPrompt(mode string, ctx *OpsIncidentContext, npcDocURL string) 
 			sampleEndpoint = ctx.Endpoint
 		}
 	}
+	var sampleLines []string
+	if policy.RequireONESProject {
+		sampleLines = append(sampleLines, "项目："+sampleProject)
+	}
+	if policy.RequireONESTicket {
+		sampleLines = append(sampleLines, "编号："+sampleTicket)
+	}
+	if policy.RequireNPCEndpoint {
+		sampleLines = append(sampleLines, "NPC："+sampleEndpoint)
+	}
 	return fmt.Sprintf(
 		"当前群会话还缺少 **%s**，暂未触发远程只读排查。%s\n"+
 			"请补充缺失信息（可直接粘贴 ONES 建群通知或引用历史消息并 `@机器人`）：\n\n"+
 			"```text\n"+
-			"项目：%s\n"+
-			"编号：%s\n"+
-			"NPC：%s\n"+
+			"%s\n"+
 			"```\n"+
 			"%s"+
 			"> 提示：全程通过只读白名单访问现场，绝不修改任何文件、配置或进程；若本群已绑定过 ONES 工单，只需补发 `NPC：<地址:端口>` 即可。",
 		strings.Join(missing, "、"),
 		recognizedBlock,
-		sampleProject,
-		sampleTicket,
-		sampleEndpoint,
+		strings.Join(sampleLines, "\n"),
 		npcTip,
 	)
 }
@@ -611,6 +632,20 @@ func BuildTicketSwitchBlockedReply(curProject, curTicket, newProject, newTicket 
 			"- 如只需查看当前绑定信息，可发送 **`@机器人 /ops status`**。",
 		curProject, curTicket, target,
 	)
+}
+
+// BuildTicketSwitchBlockedReplyForPolicy allows custom per-agent ticket switch wording.
+func BuildTicketSwitchBlockedReplyForPolicy(policy ResolvedPolicy, curProject, curTicket, newProject, newTicket string) string {
+	if strings.TrimSpace(policy.TicketSwitchMessage) != "" {
+		target := newTicket
+		if newProject != "" {
+			target = newProject + " / " + newTicket
+		}
+		msg := strings.ReplaceAll(policy.TicketSwitchMessage, "{{current_ticket}}", curProject+" / "+curTicket)
+		msg = strings.ReplaceAll(msg, "{{new_ticket}}", target)
+		return msg
+	}
+	return BuildTicketSwitchBlockedReply(curProject, curTicket, newProject, newTicket)
 }
 
 func containsString(list []string, target string) bool {

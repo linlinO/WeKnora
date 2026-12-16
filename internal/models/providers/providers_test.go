@@ -380,6 +380,12 @@ func TestFamilyExpectations(t *testing.T) {
 	if r := resolve(t, "gemini", "gemini-3.8-flash"); r.GoogleGenerativeAI.ThinkingMode != api.GoogleThinkingLevel {
 		t.Errorf("gemini/gemini-3.8-flash thinking mode = %q", r.GoogleGenerativeAI.ThinkingMode)
 	}
+	if r := resolve(t, "gemini", "gemini-4-neon"); r.API != api.APIGoogleGenerativeAI || r.GoogleGenerativeAI.ThinkingMode != api.GoogleThinkingLevel {
+		t.Errorf("gemini/gemini-4-neon resolved api=%q thinking=%q", r.API, r.GoogleGenerativeAI.ThinkingMode)
+	}
+	if r := resolve(t, "gemini", "gemini-4-custom-preview"); r.API != api.APIGoogleGenerativeAI || r.GoogleGenerativeAI.ThinkingMode != api.GoogleThinkingLevel {
+		t.Errorf("gemini/gemini-4* wildcard resolved api=%q thinking=%q", r.API, r.GoogleGenerativeAI.ThinkingMode)
+	}
 	if r := resolve(t, "anthropic", "claude-opus-5"); r.AnthropicMessages.ThinkingMode !=
 		api.AnthropicThinkingAdaptive || !r.AnthropicMessages.SupportsEffort {
 		t.Error("anthropic/claude-opus-5 should use adaptive thinking with effort")

@@ -21,8 +21,15 @@ func (s *Service) SetOpsInspectService(svc *opsinspect.Service) {
 	s.opsInspect = svc
 }
 
+func resolveOpsPolicy(agent *types.CustomAgent) opsinspect.ResolvedPolicy {
+	if agent == nil {
+		return opsinspect.ResolvedPolicy{}
+	}
+	return opsinspect.ResolvePolicy(agent.Config.OpsMode, agent.Config.OpsPolicy)
+}
+
 func isOpsAgent(agent *types.CustomAgent) bool {
-	return agent != nil && opsinspect.NormalizeOpsMode(agent.Config.OpsMode) != opsinspect.OpsModeNone
+	return resolveOpsPolicy(agent).Enabled
 }
 
 func buildGroupSessionTitle(msg *IncomingMessage) string {
@@ -130,14 +137,20 @@ func (s *Service) handleOpsInspectGate(
 		return ctx, false, nil
 	}
 
-	// Block WeCom DM early before any command or session mutation.
-	if msg.ChatType != ChatTypeGroup || strings.TrimSpace(msg.ChatID) == "" {
+	policy := resolveOpsPolicy(customAgent)
+	if !policy.Enabled {
+		return ctx, false, nil
+	}
+
+	// Block WeCom DM early before any command or session mutation when policy requires it.
+	if policy.BlockIMDM && (msg.ChatType != ChatTypeGroup || strings.TrimSpace(msg.ChatID) == "") {
 		res, err := s.opsInspect.PrepareIMTurn(ctx, opsinspect.PrepareRequest{
-			TenantID: channel.TenantID,
-			ChatID:   msg.ChatID,
-			ChatType: string(msg.ChatType),
-			OpsMode:  customAgent.Config.OpsMode,
-			Content:  msg.Content,
+			TenantID:  channel.TenantID,
+			ChatID:    msg.ChatID,
+			ChatType:  string(msg.ChatType),
+			OpsMode:   customAgent.Config.OpsMode,
+			OpsPolicy: customAgent.Config.OpsPolicy,
+			Content:   msg.Content,
 		})
 		if err != nil {
 			return ctx, true, err
@@ -148,8 +161,8 @@ func (s *Service) handleOpsInspectGate(
 		}
 	}
 
-	// Disallow direct KB writes from ops WeCom groups.
-	if isOpsBlockedKBWriteCommand(msg.Content) {
+	// Disallow direct KB writes from ops WeCom groups when configured by policy.
+	if policy.BlockDirectKBWrite && isOpsBlockedKBWriteCommand(msg.Content) {
 		_ = adapter.SendReply(ctx, msg, &ReplyMessage{
 			Content: "⚠️ 运维群机器人不支持在群内直接保存或写入知识库。\n如需修订知识库，请由远程排查机器人自动上报冲突或由管理员在后台「回答反馈 / 知识演进」工作台审核入库。",
 			IsFinal: true,
@@ -182,6 +195,7 @@ func (s *Service) handleOpsInspectGate(
 		AgentID:         customAgent.ID,
 		KnowledgeBaseID: kbID,
 		OpsMode:         customAgent.Config.OpsMode,
+		OpsPolicy:       customAgent.Config.OpsPolicy,
 		Content:         msg.Content,
 		QuoteContent:    quoteContent,
 	})

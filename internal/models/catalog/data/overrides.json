@@ -805,6 +805,70 @@
     ],
     "gemini": [
       {
+        "match": "gemini-4*",
+        "api": "google-generative-ai",
+        "compat": {
+          "thinking_mode": "level"
+        },
+        "thinking_levels": {
+          "off": null,
+          "minimal": "low",
+          "low": "low",
+          "medium": "medium",
+          "high": "high",
+          "xhigh": "high",
+          "max": "high"
+        }
+      },
+      {
+        "id": "gemini-4-neon",
+        "api": "google-generative-ai",
+        "compat": {
+          "thinking_mode": "level"
+        },
+        "thinking_levels": {
+          "off": null,
+          "minimal": "low",
+          "low": "low",
+          "medium": "medium",
+          "high": "high",
+          "xhigh": "high",
+          "max": "high"
+        }
+      },
+      {
+        "id": "gemini-4-pro",
+        "api": "google-generative-ai",
+        "compat": {
+          "thinking_mode": "level"
+        },
+        "thinking_levels": {
+          "off": null,
+          "minimal": "low",
+          "low": "low",
+          "medium": "medium",
+          "high": "high",
+          "xhigh": "high",
+          "max": "high"
+        }
+      },
+      {
+        "id": "gemini-4-flash",
+        "api": "google-generative-ai",
+        "compat": {
+          "thinking_mode": "level"
+        },
+        "thinking_levels": {
+          "off": null,
+          "minimal": "low",
+          "low": "low",
+          "medium": "medium",
+          "high": "high",
+          "xhigh": "high",
+          "max": "high"
+        }
+      },
+      {
         "match": "gemini-3*",
         "api": "google-generative-ai",
         "compat": {

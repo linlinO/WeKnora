@@ -70,11 +70,11 @@ func newGeminiProvider() *Definition {
 		ID:    GeminiID,
 		Name:  "Google Gemini",
 		Names: map[string]string{"zh-CN": "Google Gemini"},
-		Description: "gemini-3.8-flash, gemini-3.1-pro-preview, gemini-2.5-pro, gemini-embedding-2, etc. " +
+		Description: "gemini-4-neon, gemini-4-pro, gemini-3.8-flash, gemini-3.1-pro-preview, gemini-2.5-pro, gemini-embedding-2, etc. " +
 			"Native generateContent by default; set base_url to " + GeminiOpenAICompatBaseURL +
 			" to keep the OpenAI-compatible protocol.",
 		Descriptions: map[string]string{
-			"zh-CN": "gemini-3.8-flash, gemini-3.1-pro-preview, gemini-2.5-pro, gemini-embedding-2 等。" +
+			"zh-CN": "gemini-4-neon, gemini-4-pro, gemini-3.8-flash, gemini-3.1-pro-preview, gemini-2.5-pro, gemini-embedding-2 等。" +
 				"默认走原生 generateContent 协议；将 base_url 指向 " + GeminiOpenAICompatBaseURL + " 可继续使用 OpenAI 兼容协议。",
 		},
 		Website:      "https://aistudio.google.com",

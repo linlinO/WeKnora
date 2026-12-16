@@ -31,10 +31,28 @@ export interface QuestionSuggestionConfig {
   };
 }
 
+export interface OpsPolicy {
+  block_im_dm?: boolean;
+  group_shared_session?: boolean;
+  block_direct_kb_write?: boolean;
+  require_ones_project?: boolean;
+  require_ones_ticket?: boolean;
+  require_npc_endpoint?: boolean;
+  ticket_switch_mode?: 'manual_reset' | 'auto';
+  persist_workspace?: boolean;
+  enable_readonly_ssh?: boolean;
+  enable_kb_conflict_report?: boolean;
+  relax_qa_guard?: boolean;
+  dm_blocked_message?: string;
+  missing_context_hint?: string;
+  ticket_switch_message?: string;
+}
+
 export interface CustomAgentConfig {
   // ===== 基础设置 =====
   agent_mode?: 'quick-answer' | 'smart-reasoning';  // 运行模式：quick-answer=RAG模式, smart-reasoning=ReAct Agent模式
-  ops_mode?: '' | 'qa_only' | 'remote_debug';       // 运维群排查模式：""=关闭, "qa_only"=纯知识库问答(需ONES), "remote_debug"=远程只读Debug(需ONES+NPC)
+  ops_mode?: '' | 'qa_only' | 'remote_debug' | 'custom'; // 运维群排查模式预设
+  ops_policy?: OpsPolicy;                           // 每个智能体可独立调整的门禁与能力策略（绝对安全底线由后端只读强制）
   // 智能推理模式下的类型预设，用于一键应用"系统提示词 + 工具 + KB 兼容性"组合
   // 仅在 agent_mode === 'smart-reasoning' 时生效；quick-answer 模式忽略
   agent_type?: AgentType;

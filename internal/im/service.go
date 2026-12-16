@@ -1864,15 +1864,16 @@ func (s *Service) HandleMessage(ctx context.Context, msg *IncomingMessage, chann
 	}
 
 	// Early DM interception for ops-mode bots so private chats do not create dirty sessions.
-	if isOpsAgent(customAgent) && (msg.ChatType != ChatTypeGroup || strings.TrimSpace(msg.ChatID) == "") {
+	opsPolicy := resolveOpsPolicy(customAgent)
+	if opsPolicy.Enabled && opsPolicy.BlockIMDM && (msg.ChatType != ChatTypeGroup || strings.TrimSpace(msg.ChatID) == "") {
 		if _, handled, gateErr := s.handleOpsInspectGate(sessionCtx, msg, adapter, channel, "", customAgent); handled {
 			return gateErr
 		}
 	}
 
-	// 3. Resolve or create a WeKnora session (ops-mode bots always share group sessions in group chats).
+	// 3. Resolve or create a WeKnora session (ops-mode bots share group sessions when configured).
 	effectiveSessionMode := channel.SessionMode
-	if isOpsAgent(customAgent) && msg.ChatType == ChatTypeGroup {
+	if opsPolicy.Enabled && opsPolicy.GroupSharedSession && msg.ChatType == ChatTypeGroup {
 		effectiveSessionMode = string(SessionModeGroup)
 	}
 	channelSession, err := s.resolveSession(sessionCtx, msg, tenantID, agentID, channelID, effectiveSessionMode)
@@ -2072,10 +2073,13 @@ func (s *Service) executeQARequest(req *qaRequest) {
 		}
 		return
 	}
-	if req.channel.KnowledgeBaseID != "" && downloaded != nil && !isOpsAgent(req.agent) {
-		go s.processDownloadedFileToKnowledgeBase(
-			context.WithoutCancel(ctx), req.channel, downloaded,
-		)
+	if req.channel.KnowledgeBaseID != "" && downloaded != nil {
+		reqOpsPolicy := resolveOpsPolicy(req.agent)
+		if !(reqOpsPolicy.Enabled && reqOpsPolicy.BlockDirectKBWrite) {
+			go s.processDownloadedFileToKnowledgeBase(
+				context.WithoutCancel(ctx), req.channel, downloaded,
+			)
+		}
 	}
 
 	// Determine output mode from channel config.

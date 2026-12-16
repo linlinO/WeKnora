@@ -18,6 +18,7 @@ type PipelineRequest struct {
 	// Knowledge base retrieval parameters
 	KnowledgeOnly    bool          `json:"knowledge_only"`
 	OpsMode          string        `json:"-"`
+	RelaxQAGuard     bool          `json:"-"`
 	KnowledgeBaseIDs []string      `json:"knowledge_base_ids"`
 	KnowledgeIDs     []string      `json:"knowledge_ids,omitempty"`
 	SearchTargets    SearchTargets `json:"-"`
@@ -350,6 +351,8 @@ func (c *ChatManage) Clone() *ChatManage {
 			MaxRounds:                c.MaxRounds,
 			KnowledgeBaseIDs:         knowledgeBaseIDs,
 			KnowledgeOnly:            c.KnowledgeOnly,
+			OpsMode:                  c.OpsMode,
+			RelaxQAGuard:             c.RelaxQAGuard,
 			KnowledgeIDs:             knowledgeIDs,
 			SearchTargets:            searchTargets,
 			VectorThreshold:          c.VectorThreshold,

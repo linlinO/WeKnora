@@ -108,6 +108,7 @@ type WebTurnRequest struct {
 	UserID          string
 	AgentID         string
 	AgentOpsMode    string
+	AgentOpsPolicy  *types.OpsPolicy
 	IsAgentMode     bool
 	KnowledgeBaseID string
 	Query           string
@@ -490,14 +491,22 @@ func (s *Service) ContinueInWebSession(
 					wantMode = OpsModeRemoteDebug
 				}
 				for _, ag := range agents {
-					if ag != nil && NormalizeOpsMode(ag.Config.OpsMode) == wantMode {
+					if ag == nil {
+						continue
+					}
+					pol := ResolvePolicy(ag.Config.OpsMode, ag.Config.OpsPolicy)
+					if !pol.Enabled {
+						continue
+					}
+					if (wantMode == OpsModeRemoteDebug && pol.EnableReadonlySSH) ||
+						(wantMode == OpsModeQAOnly && !pol.EnableReadonlySSH) {
 						chosenAgent = ag
 						break
 					}
 				}
 				if chosenAgent == nil {
 					for _, ag := range agents {
-						if ag != nil && NormalizeOpsMode(ag.Config.OpsMode) != OpsModeNone {
+						if ag != nil && ResolvePolicy(ag.Config.OpsMode, ag.Config.OpsPolicy).Enabled {
 							chosenAgent = ag
 							break
 						}
@@ -679,12 +688,14 @@ func (s *Service) PrepareWebTurn(ctx context.Context, req WebTurnRequest) (*Turn
 			mode = OpsModeQAOnly
 		}
 	}
+	policy := ResolvePolicy(mode, req.AgentOpsPolicy)
+	effectiveRole := policy.EffectiveBotRole()
 
 	redacted := strings.TrimSpace(RedactInlineCredentials(req.Query))
-	if redacted != "" && inc.ONES.HasDirectoryKeys() {
+	if policy.PersistWorkspace && redacted != "" && inc.ONES.HasDirectoryKeys() {
 		_ = s.fs.AppendMessage(inc.ProjectName, inc.TicketNo, MessageRecord{
 			Role:    "user",
-			BotRole: mode,
+			BotRole: effectiveRole,
 			Sender:  "Web:" + nonEmpty(req.UserID, "user"),
 			Kind:    "chat",
 			Content: redacted,
@@ -692,13 +703,15 @@ func (s *Service) PrepareWebTurn(ctx context.Context, req WebTurnRequest) (*Turn
 	}
 
 	traceID := fmt.Sprintf("web_%s_%s", time.Now().Format("20060102_150405"), uuid.NewString()[:8])
+	policyCopy := policy
 	return &TurnContext{
 		TenantID:        req.TenantID,
 		ChatID:          inc.ChatID,
 		SessionID:       req.SessionID,
 		UserID:          req.UserID,
 		AgentID:         req.AgentID,
-		OpsMode:         mode,
+		OpsMode:         effectiveRole,
+		Policy:          &policyCopy,
 		TraceID:         traceID,
 		KnowledgeBaseID: req.KnowledgeBaseID,
 		Context:         inc,

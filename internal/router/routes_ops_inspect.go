@@ -23,6 +23,7 @@ func RegisterOpsInspectRoutes(r *gin.RouterGroup, h *handler.OpsInspectHandler, 
 
 	wsGroup := r.Group("/ops-inspect", g.Viewer())
 	{
+		wsGroup.GET("/prompt-templates", h.GetPromptTemplates)
 		wsGroup.GET("/workspaces", h.ListWorkspaces)
 		wsGroup.GET("/workspaces/:project/:ticket", h.GetWorkspaceDetail)
 		wsGroup.GET("/workspaces/:project/:ticket/reports/:file", h.GetWorkspaceReport)

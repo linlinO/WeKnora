@@ -11,6 +11,7 @@ const (
 	OpsModeNone        = ""
 	OpsModeQAOnly      = "qa_only"
 	OpsModeRemoteDebug = "remote_debug"
+	OpsModeCustom      = "custom"
 
 	DefaultNPCDocURL = "https://doc.weixin.qq.com/doc/w3_AIYA4AaJABECNuk6ScWo6RReCYiGw?scode=AGEAIQdLAA0TURpERXAIgANQaKABE"
 )
@@ -22,6 +23,8 @@ func NormalizeOpsMode(raw string) string {
 		return OpsModeQAOnly
 	case OpsModeRemoteDebug:
 		return OpsModeRemoteDebug
+	case OpsModeCustom:
+		return OpsModeCustom
 	default:
 		return OpsModeNone
 	}
@@ -267,6 +270,7 @@ type TurnContext struct {
 	ChannelID       string
 	AgentID         string
 	OpsMode         string
+	Policy          *ResolvedPolicy
 	TraceID         string
 	KnowledgeBaseID string
 	Context         *OpsIncidentContext

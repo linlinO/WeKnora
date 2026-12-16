@@ -124,6 +124,15 @@ func (h *OpsInspectHandler) ResetContext(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": prev})
 }
 
+// GetPromptTemplates returns the editable default prompt templates, preset gate policies,
+// and immutable code-level safety redlines for the Agent Editor UI.
+func (h *OpsInspectHandler) GetPromptTemplates(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data":    opsinspect.GetPromptTemplates(),
+	})
+}
+
 // ListWorkspaces lists persisted <Project>/<Ticket>/ directories for the current tenant.
 func (h *OpsInspectHandler) ListWorkspaces(c *gin.Context) {
 	tenantID, _, ok := h.tenantAndActor(c)

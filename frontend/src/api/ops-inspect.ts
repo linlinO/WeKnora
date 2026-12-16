@@ -169,6 +169,17 @@ export interface ContinueSessionResult {
   seeded_count: number
 }
 
+export interface OpsPromptTemplatesPayload {
+  context_placeholder: string
+  templates: Record<string, string>
+  preset_policies: Record<string, Record<string, any>>
+  immutable_redlines: string[]
+}
+
+export function getOpsPromptTemplates() {
+  return get<{ success: boolean; data: OpsPromptTemplatesPayload }>('/api/v1/ops-inspect/prompt-templates')
+}
+
 export function getOpsInspectSettings() {
   return get<{ success: boolean; data: OpsInspectSettingsSummary }>('/api/v1/admin/ops-inspect/settings')
 }

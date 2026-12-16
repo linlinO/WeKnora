@@ -36,7 +36,8 @@ type PrepareRequest struct {
 	ChannelID       string
 	AgentID         string
 	KnowledgeBaseID string
-	OpsMode         string // qa_only | remote_debug
+	OpsMode         string // qa_only | remote_debug | custom
+	OpsPolicy       *types.OpsPolicy
 	Content         string
 	QuoteContent    string
 }
@@ -376,22 +377,28 @@ func (s *Service) upsertContext(ctx context.Context, inc *OpsIncidentContext) er
 	}).Create(inc).Error
 }
 
-// PrepareIMTurn enforces WeCom DM interception, ops commands (/ops status, /ops reset, /detail, /review),
-// manual ticket switching, shared per-group ONES/NPC parsing & guidance, and local directory persistence.
+// PrepareIMTurn enforces per-agent OpsPolicy gates (DM interception, ops commands,
+// ticket switching, shared per-group ONES/NPC parsing & guidance, and local directory persistence).
 func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*PrepareResult, error) {
-	mode := NormalizeOpsMode(req.OpsMode)
-	if mode == OpsModeNone {
+	policy := ResolvePolicy(req.OpsMode, req.OpsPolicy)
+	if !policy.Enabled {
 		return &PrepareResult{Handled: false, RedactedContent: req.Content}, nil
 	}
+	mode := policy.EffectiveBotRole()
 
-	// 1. Intercept WeCom DM (non-group chats cannot bind a shared project/ticket group context).
-	if !strings.EqualFold(strings.TrimSpace(req.ChatType), "group") || strings.TrimSpace(req.ChatID) == "" {
+	// 1. Intercept WeCom DM when enabled by policy (non-group chats cannot bind a shared project/ticket group context).
+	isGroup := strings.EqualFold(strings.TrimSpace(req.ChatType), "group") && strings.TrimSpace(req.ChatID) != ""
+	if policy.BlockIMDM && !isGroup {
+		dmReply := nonEmpty(policy.DMBlockedMessage,
+			"⚠️ 运维知识库/远程排查机器人仅支持在**企业微信项目群/工单群**中使用，已拦截私聊请求。\n\n"+
+				"请前往对应的项目排查群 `@机器人` 并携带 ONES 工单信息（远程排查还需 NPC 入口地址），以建立群共享会话与 `<项目>/<单号>` 本地持久化目录。")
 		return &PrepareResult{
 			Handled: true,
-			Reply: "⚠️ 运维知识库/远程排查机器人仅支持在**企业微信项目群/工单群**中使用，已拦截私聊请求。\n\n" +
-				"请前往对应的项目排查群 `@机器人` 并携带 ONES 工单信息（远程排查还需 NPC 入口地址），以建立群共享会话与 `<项目>/<单号>` 本地持久化目录。",
+			Reply:   dmReply,
 		}, nil
 	}
+
+	chatKey := nonEmpty(req.ChatID, "dm:"+nonEmpty(req.UserID, "anonymous"))
 
 	settings, err := s.GetSettings(ctx, req.TenantID)
 	if err != nil {
@@ -406,14 +413,14 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 	if cmd, ok := ParseOpsCommand(req.Content); ok {
 		switch cmd.Name {
 		case "status":
-			inc, err := s.GetContext(ctx, req.TenantID, req.ChatID)
+			inc, err := s.GetContext(ctx, req.TenantID, chatKey)
 			if err != nil {
 				return nil, err
 			}
 			return &PrepareResult{Handled: true, Reply: formatStatusReply(inc, mode)}, nil
 
 		case "detail":
-			inc, err := s.GetContext(ctx, req.TenantID, req.ChatID)
+			inc, err := s.GetContext(ctx, req.TenantID, chatKey)
 			if err != nil {
 				return nil, err
 			}
@@ -427,7 +434,7 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 			return &PrepareResult{Handled: true, Reply: report}, nil
 
 		case "review":
-			inc, err := s.GetContext(ctx, req.TenantID, req.ChatID)
+			inc, err := s.GetContext(ctx, req.TenantID, chatKey)
 			if err != nil {
 				return nil, err
 			}
@@ -457,7 +464,7 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 			}, nil
 
 		case "reset":
-			prev, err := s.ResetContext(ctx, req.TenantID, req.ChatID, req.UserID)
+			prev, err := s.ResetContext(ctx, req.TenantID, chatKey, req.UserID)
 			if err != nil {
 				return nil, err
 			}
@@ -483,29 +490,41 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 
 	var inc *OpsIncidentContext
 	if !justReset {
-		inc, err = s.GetContext(ctx, req.TenantID, req.ChatID)
+		inc, err = s.GetContext(ctx, req.TenantID, chatKey)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	// 4. Enforce manual ticket switch: block if group is already bound to a different TicketNo.
+	// 4. Handle ticket switch policy (manual_reset vs auto).
 	if inc != nil && strings.TrimSpace(inc.TicketNo) != "" &&
 		strings.TrimSpace(parsed.ONES.TicketNo) != "" &&
 		!strings.EqualFold(strings.TrimSpace(inc.TicketNo), strings.TrimSpace(parsed.ONES.TicketNo)) {
-		return &PrepareResult{
-			Handled: true,
-			Reply:   BuildTicketSwitchBlockedReply(inc.ProjectName, inc.TicketNo, parsed.ONES.Project, parsed.ONES.TicketNo),
-		}, nil
+		if policy.TicketSwitchMode == TicketSwitchAuto {
+			prev, _ := s.ResetContext(ctx, req.TenantID, chatKey, req.UserID)
+			inc = nil
+			if prev != nil && prev.TicketNo != "" {
+				resetNotice = fmt.Sprintf("已自动切换工单（原工单 `%s / %s` 历史目录已完整保留）。", prev.ProjectName, prev.TicketNo)
+			}
+		} else {
+			return &PrepareResult{
+				Handled: true,
+				Reply:   BuildTicketSwitchBlockedReplyForPolicy(policy, inc.ProjectName, inc.TicketNo, parsed.ONES.Project, parsed.ONES.TicketNo),
+			}, nil
+		}
 	}
 
 	// 5. Merge parsed fields into the shared per-group context.
 	if inc == nil {
+		chatType := "group"
+		if !isGroup {
+			chatType = nonEmpty(req.ChatType, "direct")
+		}
 		inc = &OpsIncidentContext{
 			ID:         uuid.NewString(),
 			TenantID:   req.TenantID,
-			ChatID:     strings.TrimSpace(req.ChatID),
-			ChatType:   "group",
+			ChatID:     chatKey,
+			ChatType:   chatType,
 			DeployMode: "single",
 			Status:     "active",
 		}
@@ -549,7 +568,7 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 	}
 
 	// Create local <project>/<ticket>/ workspace as soon as both ONES directory keys are known.
-	if inc.ONES.HasDirectoryKeys() {
+	if policy.PersistWorkspace && inc.ONES.HasDirectoryKeys() {
 		if _, relPath, dirErr := s.fs.EnsureTicketDir(inc); dirErr == nil {
 			inc.WorkspaceRelPath = relPath
 		}
@@ -562,10 +581,10 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 		}
 	}
 
-	// 6. Check required fields for this bot role (qa_only vs remote_debug).
-	if missing := MissingFieldsForMode(mode, inc); len(missing) > 0 {
+	// 6. Check required fields according to this agent's ResolvedPolicy.
+	if missing := policy.MissingFields(inc); len(missing) > 0 {
 		redacted := RedactInlineCredentials(effectiveContent)
-		if inc.ONES.HasDirectoryKeys() && strings.TrimSpace(redacted) != "" {
+		if policy.PersistWorkspace && inc.ONES.HasDirectoryKeys() && strings.TrimSpace(redacted) != "" {
 			_ = s.fs.AppendMessage(inc.ProjectName, inc.TicketNo, MessageRecord{
 				Role:    "user",
 				BotRole: mode,
@@ -574,7 +593,7 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 				Content: redacted,
 			})
 		}
-		reply := BuildMissingPrompt(mode, inc, settings.NPCDocURL)
+		reply := BuildMissingPromptForPolicy(policy, inc, settings.NPCDocURL)
 		if resetNotice != "" {
 			reply = resetNotice + "\n\n" + reply
 		}
@@ -582,47 +601,53 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 	}
 
 	// 7. All required fields present -> persist message & build TurnContext.
-	if _, relPath, err := s.fs.EnsureTicketDir(inc); err == nil && relPath != "" && inc.WorkspaceRelPath != relPath {
-		inc.WorkspaceRelPath = relPath
-		_ = s.upsertContext(ctx, inc)
+	if policy.PersistWorkspace && inc.ONES.HasDirectoryKeys() {
+		if _, relPath, err := s.fs.EnsureTicketDir(inc); err == nil && relPath != "" && inc.WorkspaceRelPath != relPath {
+			inc.WorkspaceRelPath = relPath
+			_ = s.upsertContext(ctx, inc)
+		}
 	}
 
 	redacted := strings.TrimSpace(RedactInlineCredentials(StripAtMentions(effectiveContent)))
 	if redacted == "" {
-		if mode == OpsModeRemoteDebug {
+		if policy.EnableReadonlySSH {
 			redacted = "请结合知识库和当前 ONES 工单上下文，通过只读 SSH 对现场环境开展排查定位。"
 		} else {
 			redacted = "请结合知识库和当前 ONES 工单信息解答相关问题。"
 		}
 	}
 
-	_ = s.fs.AppendMessage(inc.ProjectName, inc.TicketNo, MessageRecord{
-		Role:    "user",
-		BotRole: mode,
-		Sender:  nonEmpty(req.SenderName, req.UserID),
-		Kind:    "chat",
-		Content: redacted,
-	})
-	if strings.TrimSpace(req.SessionID) != "" {
-		_ = s.fs.LinkSessionToTicket(inc.ProjectName, inc.TicketNo, TicketSessionLink{
-			SessionID: req.SessionID,
-			UserID:    req.UserID,
-			AgentID:   req.AgentID,
-			BotRole:   mode,
-			Source:    "wecom",
-			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+	if policy.PersistWorkspace && inc.ONES.HasDirectoryKeys() {
+		_ = s.fs.AppendMessage(inc.ProjectName, inc.TicketNo, MessageRecord{
+			Role:    "user",
+			BotRole: mode,
+			Sender:  nonEmpty(req.SenderName, req.UserID),
+			Kind:    "chat",
+			Content: redacted,
 		})
+		if strings.TrimSpace(req.SessionID) != "" {
+			_ = s.fs.LinkSessionToTicket(inc.ProjectName, inc.TicketNo, TicketSessionLink{
+				SessionID: req.SessionID,
+				UserID:    req.UserID,
+				AgentID:   req.AgentID,
+				BotRole:   mode,
+				Source:    "wecom",
+				UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+			})
+		}
 	}
 
 	traceID := fmt.Sprintf("%s_%s", time.Now().Format("20060102_150405"), uuid.NewString()[:8])
+	policyCopy := policy
 	tc := &TurnContext{
 		TenantID:        req.TenantID,
-		ChatID:          req.ChatID,
+		ChatID:          chatKey,
 		SessionID:       req.SessionID,
 		UserID:          req.UserID,
 		ChannelID:       req.ChannelID,
 		AgentID:         req.AgentID,
 		OpsMode:         mode,
+		Policy:          &policyCopy,
 		TraceID:         traceID,
 		KnowledgeBaseID: req.KnowledgeBaseID,
 		Context:         inc,
@@ -640,13 +665,17 @@ func (s *Service) RecordAssistantTurn(ctx context.Context, tc *TurnContext, assi
 	if s == nil || tc == nil || tc.Context == nil || !tc.Context.ONES.HasDirectoryKeys() {
 		return nil
 	}
+	if tc.Policy != nil && !tc.Policy.PersistWorkspace {
+		return nil
+	}
 	reply := strings.TrimSpace(RedactInlineCredentials(assistantReply))
 	if reply == "" {
 		return nil
 	}
 
+	isRemote := tc.OpsMode == OpsModeRemoteDebug || (tc.Policy != nil && tc.Policy.EnableReadonlySSH)
 	kind := "chat"
-	if tc.OpsMode == OpsModeRemoteDebug {
+	if isRemote {
 		kind = "report"
 	}
 	_ = s.fs.AppendMessage(tc.Context.ProjectName, tc.Context.TicketNo, MessageRecord{
@@ -656,7 +685,7 @@ func (s *Service) RecordAssistantTurn(ctx context.Context, tc *TurnContext, assi
 		Content: reply,
 	})
 
-	if tc.OpsMode != OpsModeRemoteDebug {
+	if !isRemote {
 		return nil
 	}
 
@@ -703,8 +732,8 @@ func (s *Service) RecordAssistantTurn(ctx context.Context, tc *TurnContext, assi
 	return nil
 }
 
-// BuildSystemPrompt builds the role-specific system prompt extension for qa_only or remote_debug.
-// Never includes SSH passwords.
+// BuildSystemPrompt builds the fallback role-specific system prompt extension when an agent
+// has not configured a custom editable SystemPrompt. Never includes SSH passwords.
 func BuildSystemPrompt(tc *TurnContext) string {
 	if tc == nil || tc.Context == nil {
 		return ""
@@ -712,7 +741,8 @@ func BuildSystemPrompt(tc *TurnContext) string {
 	inc := tc.Context
 	var b strings.Builder
 
-	if tc.OpsMode == OpsModeQAOnly {
+	isRemote := tc.OpsMode == OpsModeRemoteDebug || (tc.Policy != nil && tc.Policy.EnableReadonlySSH)
+	if !isRemote && (tc.OpsMode == OpsModeQAOnly || tc.OpsMode == OpsModeCustom) {
 		b.WriteString("\n\n## 群工单知识库问答上下文\n")
 		b.WriteString("你是面向现场项目的知识库问答助手。请优先结合已检索到的知识库文档，围绕当前 ONES 工单上下文用自然、清晰、有帮助的方式回答用户问题；即使文档只覆盖部分细节，也请尽量结合文档给出有用线索与排查思路，不要机械拒答。\n")
 		b.WriteString("注意：你没有远程 SSH 权限；若需要登录现场检查实时日志或进程，可提示用户在群里 `@远程排查机器人`（两类机器人自动共享本群 ONES 上下文）。\n")
@@ -720,7 +750,7 @@ func BuildSystemPrompt(tc *TurnContext) string {
 		return b.String()
 	}
 
-	if tc.OpsMode == OpsModeRemoteDebug {
+	if isRemote {
 		b.WriteString("\n\n## 运维现场只读排查专家规范（Remote Debug）\n")
 		b.WriteString("你是现场运维只读问题定位专家，同时具备 **WeKnora 知识库检索工具** 与 **受控只读 SSH 排查工具**。\n\n")
 		b.WriteString("### 1. 绝对安全红线（不可违反）\n")
@@ -792,7 +822,7 @@ func (s *Service) resolveSSHParams(ctx context.Context, tc *TurnContext) (endpoi
 	if tc == nil || tc.Context == nil {
 		return "", "", "", 0, 0, "", "", nil, errors.New("当前会话未绑定群工单/NPC 上下文，无法执行远程只读排查")
 	}
-	if tc.OpsMode != OpsModeRemoteDebug {
+	if tc.OpsMode != OpsModeRemoteDebug && (tc.Policy == nil || !tc.Policy.EnableReadonlySSH) {
 		return "", "", "", 0, 0, "", "", nil, errors.New("当前机器人未开启远程只读排查模式")
 	}
 	inc := tc.Context

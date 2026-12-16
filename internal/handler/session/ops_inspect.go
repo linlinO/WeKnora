@@ -5,6 +5,7 @@ import (
 
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/opsinspect"
+	"github.com/Tencent/WeKnora/internal/types"
 )
 
 // SetOpsInspectService injects the ops-inspection service so Web sessions created from
@@ -25,9 +26,11 @@ func (h *Handler) attachOpsWorkspaceTurn(ctx context.Context, reqCtx *qaRequestC
 	}
 	agentID := ""
 	agentOpsMode := ""
+	var agentOpsPolicy *types.OpsPolicy
 	if reqCtx.customAgent != nil {
 		agentID = reqCtx.customAgent.ID
 		agentOpsMode = reqCtx.customAgent.Config.OpsMode
+		agentOpsPolicy = reqCtx.customAgent.Config.OpsPolicy
 	}
 	kbID := ""
 	if len(reqCtx.knowledgeBaseIDs) > 0 {
@@ -40,6 +43,7 @@ func (h *Handler) attachOpsWorkspaceTurn(ctx context.Context, reqCtx *qaRequestC
 		UserID:          reqCtx.session.UserID,
 		AgentID:         agentID,
 		AgentOpsMode:    agentOpsMode,
+		AgentOpsPolicy:  agentOpsPolicy,
 		IsAgentMode:     mode == qaModeAgent,
 		KnowledgeBaseID: kbID,
 		Query:           reqCtx.query,

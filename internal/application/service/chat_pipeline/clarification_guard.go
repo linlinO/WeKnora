@@ -31,7 +31,7 @@ func (*PluginClarificationGuard) ActivationEvents() []types.EventType {
 	return []types.EventType{types.QUESTION_READINESS, types.EVIDENCE_READINESS}
 }
 func (p *PluginClarificationGuard) OnEvent(ctx context.Context, kind types.EventType, cm *types.ChatManage, next func() *PluginError) *PluginError {
-	if !cm.KnowledgeOnly || cm.OpsMode == "qa_only" {
+	if !cm.KnowledgeOnly || cm.RelaxQAGuard {
 		return next()
 	}
 	if kind == types.QUESTION_READINESS {

@@ -1712,6 +1712,114 @@
     ],
     "gemini": [
       {
+        "name": "Gemini 4 family (thinkingLevel)",
+        "match": "gemini-4*",
+        "reasoning": true,
+        "input": [
+          "text",
+          "image",
+          "audio",
+          "video"
+        ],
+        "context_window": 1048576,
+        "max_output_tokens": 65536,
+        "source": "https://ai.google.dev/gemini-api/docs/thinking",
+        "api": "google-generative-ai",
+        "compat": {
+          "thinking_mode": "level"
+        },
+        "thinking_levels": {
+          "off": null,
+          "minimal": "low",
+          "low": "low",
+          "medium": "medium",
+          "high": "high",
+          "xhigh": "high",
+          "max": "high"
+        }
+      },
+      {
+        "id": "gemini-4-neon",
+        "name": "Gemini 4 Neon",
+        "reasoning": true,
+        "input": [
+          "text",
+          "image",
+          "audio",
+          "video"
+        ],
+        "context_window": 1048576,
+        "max_output_tokens": 65536,
+        "source": "https://ai.google.dev/gemini-api/docs/thinking",
+        "api": "google-generative-ai",
+        "compat": {
+          "thinking_mode": "level"
+        },
+        "thinking_levels": {
+          "off": null,
+          "minimal": "low",
+          "low": "low",
+          "medium": "medium",
+          "high": "high",
+          "xhigh": "high",
+          "max": "high"
+        }
+      },
+      {
+        "id": "gemini-4-pro",
+        "name": "Gemini 4 Pro",
+        "reasoning": true,
+        "input": [
+          "text",
+          "image",
+          "audio",
+          "video"
+        ],
+        "context_window": 1048576,
+        "max_output_tokens": 65536,
+        "source": "https://ai.google.dev/gemini-api/docs/thinking",
+        "api": "google-generative-ai",
+        "compat": {
+          "thinking_mode": "level"
+        },
+        "thinking_levels": {
+          "off": null,
+          "minimal": "low",
+          "low": "low",
+          "medium": "medium",
+          "high": "high",
+          "xhigh": "high",
+          "max": "high"
+        }
+      },
+      {
+        "id": "gemini-4-flash",
+        "name": "Gemini 4 Flash",
+        "reasoning": true,
+        "input": [
+          "text",
+          "image",
+          "audio",
+          "video"
+        ],
+        "context_window": 1048576,
+        "max_output_tokens": 65536,
+        "source": "https://ai.google.dev/gemini-api/docs/thinking",
+        "api": "google-generative-ai",
+        "compat": {
+          "thinking_mode": "level"
+        },
+        "thinking_levels": {
+          "off": null,
+          "minimal": "low",
+          "low": "low",
+          "medium": "medium",
+          "high": "high",
+          "xhigh": "high",
+          "max": "high"
+        }
+      },
+      {
         "name": "Gemini 3 family (thinkingLevel)",
         "match": "gemini-3*",
         "reasoning": true,

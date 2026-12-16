@@ -153,15 +153,39 @@ func (a *CustomAgent) ValidateAvatar() error {
 	return nil
 }
 
+// OpsPolicy defines per-agent configurable IM gates, context requirements,
+// capability injections, and optional gate message templates.
+// Go code-level read-only SSH protections (command whitelist, no writes/chaining,
+// CIDR allowlist, AES-GCM credential encryption) are immutable invariants and
+// cannot be disabled through OpsPolicy.
+type OpsPolicy struct {
+	BlockIMDM              *bool  `yaml:"block_im_dm,omitempty" json:"block_im_dm,omitempty"`
+	GroupSharedSession     *bool  `yaml:"group_shared_session,omitempty" json:"group_shared_session,omitempty"`
+	BlockDirectKBWrite     *bool  `yaml:"block_direct_kb_write,omitempty" json:"block_direct_kb_write,omitempty"`
+	RequireONESProject     *bool  `yaml:"require_ones_project,omitempty" json:"require_ones_project,omitempty"`
+	RequireONESTicket      *bool  `yaml:"require_ones_ticket,omitempty" json:"require_ones_ticket,omitempty"`
+	RequireNPCEndpoint     *bool  `yaml:"require_npc_endpoint,omitempty" json:"require_npc_endpoint,omitempty"`
+	TicketSwitchMode       string `yaml:"ticket_switch_mode,omitempty" json:"ticket_switch_mode,omitempty"` // "manual_reset" | "auto"
+	PersistWorkspace       *bool  `yaml:"persist_workspace,omitempty" json:"persist_workspace,omitempty"`
+	EnableReadonlySSH      *bool  `yaml:"enable_readonly_ssh,omitempty" json:"enable_readonly_ssh,omitempty"`
+	EnableKBConflictReport *bool  `yaml:"enable_kb_conflict_report,omitempty" json:"enable_kb_conflict_report,omitempty"`
+	RelaxQAGuard           *bool  `yaml:"relax_qa_guard,omitempty" json:"relax_qa_guard,omitempty"`
+	DMBlockedMessage       string `yaml:"dm_blocked_message,omitempty" json:"dm_blocked_message,omitempty"`
+	MissingContextHint     string `yaml:"missing_context_hint,omitempty" json:"missing_context_hint,omitempty"`
+	TicketSwitchMessage    string `yaml:"ticket_switch_message,omitempty" json:"ticket_switch_message,omitempty"`
+}
+
 // CustomAgentConfig represents the configuration of a custom agent
 type CustomAgentConfig struct {
 	// ===== Basic Settings =====
 	// Agent mode: "quick-answer" for RAG mode, "smart-reasoning" for ReAct agent mode
 	AgentMode string `yaml:"agent_mode" json:"agent_mode" extensions:"x-agent"`
 	// OpsMode enables WeCom ops-inspection workflow gating for this agent:
-	// "" (disabled), "qa_only" (requires ONES info + group context, natural KB QA),
-	// "remote_debug" (requires ONES + NPC info + group context, KB + read-only SSH + KB conflict reporting).
+	// "" (disabled), "qa_only", "remote_debug", or "custom".
 	OpsMode string `yaml:"ops_mode,omitempty" json:"ops_mode,omitempty" extensions:"x-agent"`
+	// OpsPolicy stores per-agent overrides for IM gates, required context fields,
+	// capability injections, and editable gate message templates.
+	OpsPolicy *OpsPolicy `yaml:"ops_policy,omitempty" json:"ops_policy,omitempty"`
 	// AgentType is a preset category under smart-reasoning mode that pre-fills
 	// system prompt, allowed tools and recommended KB compatibility.
 	// Valid values: "rag-qa", "wiki-qa", "hybrid-rag-wiki", "custom".
@@ -682,7 +706,16 @@ func (a *CustomAgent) EnsureDefaults() {
 
 // IsAgentMode returns true if this agent uses ReAct agent mode
 func (a *CustomAgent) IsAgentMode() bool {
-	return a.Config.AgentMode == AgentModeSmartReasoning || a.Config.OpsMode == "remote_debug"
+	if a.Config.AgentMode == AgentModeSmartReasoning || a.Config.OpsMode == "remote_debug" {
+		return true
+	}
+	if p := a.Config.OpsPolicy; p != nil {
+		if (p.EnableReadonlySSH != nil && *p.EnableReadonlySSH) ||
+			(p.EnableKBConflictReport != nil && *p.EnableKBConflictReport) {
+			return true
+		}
+	}
+	return false
 }
 
 // SuggestedQuestion 推荐问题

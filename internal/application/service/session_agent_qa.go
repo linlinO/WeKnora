@@ -184,7 +184,7 @@ func (s *sessionService) AgentQA(
 		// the agent. If a Wiki-only agent doesn't need reranking,
 		// agentRequiresRerankModel() below already lets it pass.
 		rerankModelID := req.CustomAgent.Config.RerankModelID
-		if rerankModelID == "" && (types.UsesWorkspaceModelFallback(req.CustomAgent) || opsinspect.NormalizeOpsMode(req.CustomAgent.Config.OpsMode) != opsinspect.OpsModeNone) {
+		if rerankModelID == "" && (types.UsesWorkspaceModelFallback(req.CustomAgent) || opsinspect.ResolvePolicy(req.CustomAgent.Config.OpsMode, req.CustomAgent.Config.OpsPolicy).Enabled) {
 			// Internal agents and ops-mode agents fall back to any workspace rerank
 			// model, or keep raw retrieval order when the workspace has none.
 			models, listErr := s.modelService.ListModels(ctx)
@@ -344,11 +344,15 @@ func (s *sessionService) AgentQA(
 	engine.SetRunMode(req.Mode)
 	runNote := strings.TrimSpace(req.RunNote)
 	if tc := opsinspect.TurnContextFromContext(ctx); tc != nil {
-		if opsPrompt := strings.TrimSpace(opsinspect.BuildSystemPrompt(tc)); opsPrompt != "" {
-			if runNote != "" {
-				runNote += "\n\n" + opsPrompt
-			} else {
-				runNote = opsPrompt
+		// When the agent already uses an editable custom SystemPrompt, live {{ops_context}}
+		// was injected directly into agentConfig.SystemPrompt so we do not duplicate hardcoded rules.
+		if !agentConfig.UseCustomSystemPrompt || strings.TrimSpace(agentConfig.SystemPrompt) == "" {
+			if opsPrompt := strings.TrimSpace(opsinspect.BuildSystemPrompt(tc)); opsPrompt != "" {
+				if runNote != "" {
+					runNote += "\n\n" + opsPrompt
+				} else {
+					runNote = opsPrompt
+				}
 			}
 		}
 	}
@@ -550,6 +554,7 @@ func (s *sessionService) buildAgentConfig(
 		MaxCompletionTokens:           customAgent.Config.MaxCompletionTokens,
 		RetainRetrievalHistory:        customAgent.Config.RetainRetrievalHistory,
 		OpsMode:                       opsinspect.NormalizeOpsMode(customAgent.Config.OpsMode),
+		OpsPolicy:                     customAgent.Config.OpsPolicy,
 		SharedAgentReadOnly:           req.SharedAgentReadOnly,
 		AssistantAccess:               types.CapAccessLevel(req.AssistantAccess, customAgent.Config.AccessLevel),
 		// The model is always told it may call tools in parallel; without
@@ -614,7 +619,8 @@ func (s *sessionService) buildAgentConfig(
 	// An unset list selects the default tools; an empty one means none.
 	agentConfig.AllowedTools = tools.EffectiveAllowedTools(customAgent.Config.AllowedTools)
 	// Remote debug agents always retain KB retrieval tools alongside their SSH tools when KB scope exists.
-	if agentConfig.OpsMode == opsinspect.OpsModeRemoteDebug && customAgent.Config.KBSelectionMode != "none" {
+	opsPolicy := opsinspect.ResolvePolicy(customAgent.Config.OpsMode, customAgent.Config.OpsPolicy)
+	if opsPolicy.EnableReadonlySSH && customAgent.Config.KBSelectionMode != "none" {
 		for _, kbTool := range []string{tools.ToolSearchKnowledge, tools.ToolReadDocument, tools.ToolListDocuments} {
 			if !slices.Contains(agentConfig.AllowedTools, kbTool) {
 				agentConfig.AllowedTools = append(agentConfig.AllowedTools, kbTool)
@@ -628,10 +634,10 @@ func (s *sessionService) buildAgentConfig(
 	applyPerRequestSkillScope(ctx, agentConfig, customAgent.Config.SkillsSelectionMode, req.SkillNames)
 	applyPerRequestMCPScope(ctx, agentConfig, customAgent.Config.MCPServices, isSharedAgent, req.MCPServiceIDs)
 
-	// Use custom agent's system prompt if specified
+	// Use custom agent's system prompt if specified, substituting {{ops_context}} with live incident context.
 	if systemPrompt, _ := s.cfg.ResolveCustomAgentPrompts(customAgent); systemPrompt != "" {
 		agentConfig.UseCustomSystemPrompt = true
-		agentConfig.SystemPrompt = systemPrompt
+		agentConfig.SystemPrompt = opsinspect.ApplyPromptWithOpsContext(systemPrompt, opsinspect.TurnContextFromContext(ctx))
 	}
 
 	logger.Infof(ctx, "Custom agent config applied: MaxIterations=%d, Temperature=%.2f, AllowedTools=%v, WebSearchEnabled=%v",

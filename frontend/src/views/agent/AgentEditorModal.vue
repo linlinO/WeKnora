@@ -86,10 +86,12 @@
               <p class="desc">
                 {{
                   opsMode === 'remote_debug'
-                    ? '远程只读 Debug：要求企微群提供 ONES 项目/单号 + NPC 地址，自动共享群上下文与本地目录，同时具备知识库检索、只读 SSH 排查与知识库冲突反馈能力。'
+                    ? '远程只读 Debug 预设：要求企微群提供 ONES 项目/单号 + NPC 地址，自动共享群上下文与本地目录，具备知识库检索、只读 SSH 排查与知识库冲突上报能力。'
                     : opsMode === 'qa_only'
-                      ? '纯知识库问答：要求企微群提供 ONES 项目/单号，与同群远程机器人共享上下文与本地目录，自然回应知识库内容，不暴露 SSH 工具。'
-                      : '关闭：普通智能体模式，不启用企微群 ONES/NPC 门禁与本地工单目录持久化。'
+                      ? '纯知识库问答预设：要求企微群提供 ONES 项目/单号，与同群远程机器人共享上下文与本地目录，放宽严格拒答，不暴露 SSH 工具。'
+                      : opsMode === 'custom'
+                        ? '自定义策略：自由组合下方的门禁与能力积木（绝对只读安全底线由后端代码层强制锁定）。'
+                        : '关闭：普通智能体模式，不启用企微群 ONES/NPC 门禁与本地工单目录持久化。'
                 }}
               </p>
             </div>
@@ -98,7 +100,122 @@
                 <t-radio-button value="">关闭</t-radio-button>
                 <t-radio-button value="qa_only">纯知识库问答</t-radio-button>
                 <t-radio-button value="remote_debug">远程只读 Debug</t-radio-button>
+                <t-radio-button value="custom">自定义策略</t-radio-button>
               </t-radio-group>
+            </div>
+          </div>
+
+          <!-- 运维门禁与能力配置卡片（方案 A：绝对只读底线锁定 + 其余门禁与提示词全部可编辑） -->
+          <div v-if="!isBuiltinAgent && opsMode !== ''" class="ops-policy-card">
+            <div class="ops-redline-banner">
+              <div class="ops-redline-banner__title">
+                🔒 绝对安全底线（Go 代码层强制只读生效，无法在页面或提示词中关闭）
+              </div>
+              <ul class="ops-redline-banner__list">
+                <li v-for="(line, idx) in opsImmutableRedlines" :key="idx">{{ line }}</li>
+              </ul>
+            </div>
+
+            <div class="ops-policy-section">
+              <div class="ops-policy-section__title">入口与会话门禁</div>
+              <div class="ops-policy-grid">
+                <t-checkbox :checked="!!activeOpsPolicy.block_im_dm"
+                  @change="(v: boolean) => setOpsPolicyField('block_im_dm', v)">
+                  拦截企微私聊（仅允许项目/工单群聊）
+                </t-checkbox>
+                <t-checkbox :checked="!!activeOpsPolicy.group_shared_session"
+                  @change="(v: boolean) => setOpsPolicyField('group_shared_session', v)">
+                  群内成员共享上下文会话
+                </t-checkbox>
+                <t-checkbox :checked="!!activeOpsPolicy.block_direct_kb_write"
+                  @change="(v: boolean) => setOpsPolicyField('block_direct_kb_write', v)">
+                  禁止群内直接写知识库（拦截 /correct /archive 与自动入库）
+                </t-checkbox>
+              </div>
+            </div>
+
+            <div class="ops-policy-section">
+              <div class="ops-policy-section__title">上下文必填门禁与工单目录</div>
+              <div class="ops-policy-grid">
+                <t-checkbox :checked="!!activeOpsPolicy.require_ones_project"
+                  @change="(v: boolean) => setOpsPolicyField('require_ones_project', v)">
+                  要求提供 ONES 所属项目
+                </t-checkbox>
+                <t-checkbox :checked="!!activeOpsPolicy.require_ones_ticket"
+                  @change="(v: boolean) => setOpsPolicyField('require_ones_ticket', v)">
+                  要求提供 ONES 单号/链接
+                </t-checkbox>
+                <t-checkbox :checked="!!activeOpsPolicy.require_npc_endpoint"
+                  @change="(v: boolean) => setOpsPolicyField('require_npc_endpoint', v)">
+                  要求提供 NPC 远程入口地址
+                </t-checkbox>
+                <t-checkbox :checked="!!activeOpsPolicy.persist_workspace"
+                  @change="(v: boolean) => setOpsPolicyField('persist_workspace', v)">
+                  本地持久化 &lt;项目&gt;/&lt;单号&gt; 目录（含 Web 运维项目浏览）
+                </t-checkbox>
+              </div>
+              <div class="ops-policy-inline-row">
+                <span class="ops-policy-inline-label">群内出现新 ONES 工单时：</span>
+                <t-radio-group size="small" :value="activeOpsPolicy.ticket_switch_mode || 'manual_reset'"
+                  @change="(v: any) => setOpsPolicyField('ticket_switch_mode', v)">
+                  <t-radio-button value="manual_reset">要求手动 @机器人 /ops reset 切换</t-radio-button>
+                  <t-radio-button value="auto">自动切换新工单</t-radio-button>
+                </t-radio-group>
+              </div>
+            </div>
+
+            <div class="ops-policy-section">
+              <div class="ops-policy-section__title">工具能力与问答策略</div>
+              <div class="ops-policy-grid">
+                <t-checkbox :checked="!!activeOpsPolicy.enable_readonly_ssh"
+                  @change="(v: boolean) => setOpsPolicyField('enable_readonly_ssh', v)">
+                  启用只读 SSH 工具（ops_preflight_triage / ops_readonly_ssh）
+                </t-checkbox>
+                <t-checkbox :checked="!!activeOpsPolicy.enable_kb_conflict_report"
+                  @change="(v: boolean) => setOpsPolicyField('enable_kb_conflict_report', v)">
+                  启用知识库冲突上报（写入「回答反馈 / 知识演进」审核）
+                </t-checkbox>
+                <t-checkbox :checked="!!activeOpsPolicy.relax_qa_guard"
+                  @change="(v: boolean) => setOpsPolicyField('relax_qa_guard', v)">
+                  放宽纯知识库严格拒答（自然结合文档回答）
+                </t-checkbox>
+              </div>
+            </div>
+
+            <div class="ops-policy-actions">
+              <t-button size="small" variant="outline" theme="primary" :loading="loadingOpsTemplates"
+                @click="fillDefaultOpsPrompt(true)">
+                一键填充默认运维提示词并前往编辑
+              </t-button>
+              <span class="ops-policy-hint">
+                提示词可在左侧「提示词设置」随时编辑，支持 <code>{{ '\{\{ops_context\}\}' }}</code> 占位符动态注入群工单与 NPC 上下文。
+              </span>
+            </div>
+
+            <div class="ops-policy-custom-messages">
+              <t-button size="small" variant="text" @click="showOpsCustomMessages = !showOpsCustomMessages">
+                {{ showOpsCustomMessages ? '收起自定义门禁引导文案 ▲' : '展开自定义门禁引导文案（可选，留空使用系统默认） ▼' }}
+              </t-button>
+              <div v-if="showOpsCustomMessages" class="ops-policy-custom-messages__body">
+                <div class="ops-msg-field">
+                  <label>私聊拦截提示文案</label>
+                  <t-textarea :value="activeOpsPolicy.dm_blocked_message || ''"
+                    @change="(v: any) => setOpsPolicyField('dm_blocked_message', String(v || ''))"
+                    placeholder="留空则使用系统默认私聊拦截说明" :autosize="{ minRows: 2, maxRows: 4 }" />
+                </div>
+                <div class="ops-msg-field">
+                  <label>缺失上下文引导文案（支持 <code>{{ '\{\{missing\}\}' }}</code>、<code>{{ '\{\{npc_doc_url\}\}' }}</code>）</label>
+                  <t-textarea :value="activeOpsPolicy.missing_context_hint || ''"
+                    @change="(v: any) => setOpsPolicyField('missing_context_hint', String(v || ''))"
+                    placeholder="留空则使用系统默认缺失字段引导卡片" :autosize="{ minRows: 2, maxRows: 5 }" />
+                </div>
+                <div class="ops-msg-field">
+                  <label>工单切换拦截提示文案（支持 <code>{{ '\{\{current_ticket\}\}' }}</code>、<code>{{ '\{\{new_ticket\}\}' }}</code>）</label>
+                  <t-textarea :value="activeOpsPolicy.ticket_switch_message || ''"
+                    @change="(v: any) => setOpsPolicyField('ticket_switch_message', String(v || ''))"
+                    placeholder="留空则使用系统默认工单切换提示" :autosize="{ minRows: 2, maxRows: 4 }" />
+                </div>
+              </div>
             </div>
           </div>
 
@@ -226,6 +343,10 @@
                   :placeholder="systemPromptPlaceholder" :autosize="{ minRows: 10, maxRows: 25 }"
                   @input="handlePromptInput" class="system-prompt-textarea" />
                 <div class="textarea-actions">
+                  <t-button v-if="opsMode !== ''" size="small" variant="outline" theme="primary"
+                    :loading="loadingOpsTemplates" @click="fillDefaultOpsPrompt(false)">
+                    填充默认运维提示词
+                  </t-button>
                   <AssistantActionButton class="prompt-assistant-action"
                     :label="$t(formData.config.system_prompt?.trim() ? 'assistant.actions.refinePrompt' : 'assistant.actions.writePrompt')"
                     :query="$t(formData.config.system_prompt?.trim() ? 'assistant.prompts.refinePrompt' : 'assistant.prompts.writePrompt')"
@@ -241,6 +362,10 @@
                   :placeholder="systemPromptPlaceholder" :autosize="{ minRows: 10, maxRows: 25 }"
                   @input="handlePromptInput" class="system-prompt-textarea" />
                 <div class="textarea-actions">
+                  <t-button v-if="opsMode !== ''" size="small" variant="outline" theme="primary"
+                    :loading="loadingOpsTemplates" @click="fillDefaultOpsPrompt(false)">
+                    填充默认运维提示词
+                  </t-button>
                   <AssistantActionButton class="prompt-assistant-action"
                     :label="$t(formData.config.system_prompt?.trim() ? 'assistant.actions.refinePrompt' : 'assistant.actions.writePrompt')"
                     :query="$t(formData.config.system_prompt?.trim() ? 'assistant.prompts.refinePrompt' : 'assistant.prompts.writePrompt')"
@@ -1939,7 +2064,9 @@ import {
   type AgentType,
   type AgentTypeKBFilter,
   type KBCapabilities,
+  type OpsPolicy,
 } from '@/api/agent';
+import { getOpsPromptTemplates, type OpsPromptTemplatesPayload } from '@/api/ops-inspect';
 import { type ModelConfig } from '@/api/model';
 import { type AgentNotReadyReasonKey, agentRequiresRerankModel } from '@/utils/agent-readiness';
 import { normalizeLegacyToolNames } from '@/utils/legacy-tool-names';
@@ -2802,7 +2929,17 @@ const placeholderData = ref<{
 
 // 系统提示词占位符（根据模式动态选择）
 const availablePlaceholders = computed(() => {
-  return isAgentMode.value ? placeholderData.value.agent_system_prompt : placeholderData.value.system_prompt;
+  const base = isAgentMode.value ? placeholderData.value.agent_system_prompt : placeholderData.value.system_prompt;
+  if (opsMode.value === '') return base;
+  if (base.some((p: PlaceholderDefinition) => p.name === 'ops_context')) return base;
+  return [
+    ...base,
+    {
+      name: 'ops_context',
+      label: 'ops_context',
+      description: '运行时自动注入当前企微群绑定的 ONES 工单、NPC 入口与前序命令上下文',
+    },
+  ];
 });
 
 // 上下文模板占位符
@@ -2935,7 +3072,8 @@ const defaultFormData = {
   config: {
     // 基础设置
     agent_mode: 'smart-reasoning' as 'quick-answer' | 'smart-reasoning',
-    ops_mode: '' as '' | 'qa_only' | 'remote_debug',
+    ops_mode: '' as '' | 'qa_only' | 'remote_debug' | 'custom',
+    ops_policy: undefined as OpsPolicy | undefined,
     system_prompt: '',
     context_template: '',
     // 模型设置
@@ -3095,15 +3233,124 @@ const agentMode = computed({
   set: (val: 'quick-answer' | 'smart-reasoning') => { formData.value.config.agent_mode = val; }
 });
 
+const DEFAULT_OPS_REDLINES = [
+  '只读 SSH 命令白名单（Go 代码层 sshguard 强校验，禁止写文件、重启/停服务、kill、改配置、命令链 && / ; / 重定向）',
+  '目标 CIDR / IP 白名单校验与单轮 SSH 步数上限（由管理员在「系统设置 → 运维排查设置」统一管控）',
+  'SSH 凭据 AES-GCM 静态加密存储，消息入库与发往大模型前自动脱敏',
+];
+
+const opsPromptTemplates = ref<OpsPromptTemplatesPayload | null>(null);
+const loadingOpsTemplates = ref(false);
+const showOpsCustomMessages = ref(false);
+
+const opsImmutableRedlines = computed(() =>
+  opsPromptTemplates.value?.immutable_redlines?.length
+    ? opsPromptTemplates.value.immutable_redlines
+    : DEFAULT_OPS_REDLINES,
+);
+
+const buildPresetOpsPolicy = (mode: 'qa_only' | 'remote_debug' | 'custom'): OpsPolicy => {
+  const base: OpsPolicy = {
+    block_im_dm: true,
+    group_shared_session: true,
+    block_direct_kb_write: true,
+    require_ones_project: true,
+    require_ones_ticket: true,
+    require_npc_endpoint: mode === 'remote_debug',
+    ticket_switch_mode: 'manual_reset',
+    persist_workspace: true,
+    enable_readonly_ssh: mode === 'remote_debug',
+    enable_kb_conflict_report: mode === 'remote_debug',
+    relax_qa_guard: mode === 'qa_only',
+    dm_blocked_message: '',
+    missing_context_hint: '',
+    ticket_switch_message: '',
+  };
+  return base;
+};
+
+const ensureOpsPromptTemplatesLoaded = async () => {
+  if (opsPromptTemplates.value) return opsPromptTemplates.value;
+  loadingOpsTemplates.value = true;
+  try {
+    const res: any = await getOpsPromptTemplates();
+    if (res?.data) {
+      opsPromptTemplates.value = res.data as OpsPromptTemplatesPayload;
+    }
+  } catch (err) {
+    console.warn('[OpsInspect] Failed to load prompt templates:', err);
+  } finally {
+    loadingOpsTemplates.value = false;
+  }
+  return opsPromptTemplates.value;
+};
+
 const opsMode = computed({
-  get: () => (formData.value.config.ops_mode || '') as '' | 'qa_only' | 'remote_debug',
-  set: (val: '' | 'qa_only' | 'remote_debug') => {
+  get: () => (formData.value.config.ops_mode || '') as '' | 'qa_only' | 'remote_debug' | 'custom',
+  set: (val: '' | 'qa_only' | 'remote_debug' | 'custom') => {
     formData.value.config.ops_mode = val;
+    if (!val) {
+      formData.value.config.ops_policy = undefined;
+      return;
+    }
+    const prev = formData.value.config.ops_policy || {};
+    const preset = buildPresetOpsPolicy(val);
+    formData.value.config.ops_policy = {
+      ...preset,
+      dm_blocked_message: prev.dm_blocked_message || '',
+      missing_context_hint: prev.missing_context_hint || '',
+      ticket_switch_message: prev.ticket_switch_message || '',
+    };
     if (val === 'remote_debug') {
       formData.value.config.agent_mode = 'smart-reasoning';
     }
+    void ensureOpsPromptTemplatesLoaded();
   },
 });
+
+const activeOpsPolicy = computed<OpsPolicy>(() => {
+  const mode = opsMode.value;
+  if (!mode) return {};
+  return {
+    ...buildPresetOpsPolicy(mode),
+    ...(formData.value.config.ops_policy || {}),
+  };
+});
+
+const setOpsPolicyField = <K extends keyof OpsPolicy>(key: K, val: OpsPolicy[K]) => {
+  const mode = opsMode.value;
+  if (!mode) return;
+  const next: OpsPolicy = {
+    ...activeOpsPolicy.value,
+    [key]: val,
+  };
+  formData.value.config.ops_policy = next;
+  if ((key === 'enable_readonly_ssh' || key === 'enable_kb_conflict_report') && val === true) {
+    formData.value.config.agent_mode = 'smart-reasoning';
+  }
+};
+
+const fillDefaultOpsPrompt = async (switchToPromptsSection: boolean) => {
+  const payload = await ensureOpsPromptTemplatesLoaded();
+  const isRemote = !!activeOpsPolicy.value.enable_readonly_ssh || opsMode.value === 'remote_debug';
+  const key = isRemote ? 'remote_debug' : 'qa_only';
+  const tmpl = payload?.templates?.[key];
+  if (!tmpl) {
+    MessagePlugin.warning('未能获取默认运维提示词模板，请稍后重试');
+    return;
+  }
+  formData.value.config.system_prompt = tmpl;
+  formData.value.config.system_prompt_id = '';
+  if (switchToPromptsSection) {
+    currentSection.value = 'prompts';
+    activePromptAnchor.value = 'system';
+  }
+  MessagePlugin.success(
+    isRemote
+      ? '已填充「远程只读 Debug」默认运维提示词，您可自由修改并保存'
+      : '已填充「纯知识库问答」默认运维提示词，您可自由修改并保存',
+  );
+};
 
 const isAgentMode = computed(() => agentMode.value === 'smart-reasoning');
 
@@ -3690,6 +3937,22 @@ watch(() => props.visible, async (val) => {
 
       // 补全可能缺失的字段
       agentData.config = { ...defaultFormData.config, ...agentData.config };
+      if (agentData.config.ops_mode) {
+        const mode = agentData.config.ops_mode as 'qa_only' | 'remote_debug' | 'custom';
+        agentData.config.ops_policy = {
+          ...buildPresetOpsPolicy(mode),
+          ...(agentData.config.ops_policy || {}),
+        };
+        showOpsCustomMessages.value = Boolean(
+          agentData.config.ops_policy.dm_blocked_message ||
+          agentData.config.ops_policy.missing_context_hint ||
+          agentData.config.ops_policy.ticket_switch_message,
+        );
+        void ensureOpsPromptTemplatesLoaded();
+      } else {
+        agentData.config.ops_policy = undefined;
+        showOpsCustomMessages.value = false;
+      }
       if (agentData.config.thinking == null) {
         agentData.config.thinking = false;
       }
@@ -5164,6 +5427,10 @@ const handleSave = async () => {
   pruneSelectedSkills()
 
   if (hostOnly.value) formData.value.config.sandbox_config_id = ''
+
+  if (!formData.value.config.ops_mode) {
+    formData.value.config.ops_policy = undefined;
+  }
 
   const payload = { ...formData.value, config: serializeAgentPrompts({ ...formData.value.config, allowed_tools: allowedToolsToSave() }, promptTemplates.value) };
   saving.value = true;
@@ -6929,5 +7196,116 @@ const handleSave = async () => {
   line-height: 1.4;
   white-space: normal;
   overflow-wrap: break-word;
+}
+
+.ops-policy-card {
+  margin: 4px 0 18px;
+  padding: 14px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--td-border-level-1-color);
+  background: var(--td-bg-color-secondarycontainer);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ops-redline-banner {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--td-warning-color-1, #fff4e5);
+  border: 1px solid var(--td-warning-color-3, #ffd591);
+}
+
+.ops-redline-banner__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--td-warning-color-7, #ad4e00);
+  margin-bottom: 6px;
+}
+
+.ops-redline-banner__list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--td-text-color-secondary);
+}
+
+.ops-policy-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ops-policy-section__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--td-text-color-primary);
+}
+
+.ops-policy-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+}
+
+.ops-policy-inline-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.ops-policy-inline-label {
+  font-size: 12px;
+  color: var(--td-text-color-secondary);
+}
+
+.ops-policy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--td-border-level-1-color);
+}
+
+.ops-policy-hint {
+  font-size: 12px;
+  color: var(--td-text-color-secondary);
+  line-height: 1.5;
+
+  code {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--td-bg-color-component);
+    color: var(--td-brand-color);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+}
+
+.ops-policy-custom-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ops-policy-custom-messages__body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.ops-msg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+
+  label {
+    font-size: 12px;
+    color: var(--td-text-color-secondary);
+  }
 }
 </style>
