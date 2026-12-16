@@ -26,6 +26,9 @@ func openMigratedSQLiteForUTCTests(t *testing.T) *gorm.DB {
 	require.NoError(t, database.RunMigrationsWithOptions("sqlite3://unused", database.MigrationOptions{
 		SQLiteDBPath: dbPath,
 	}))
+	require.NoError(t, database.RunCustomMigrationsWithOptions("sqlite3://unused", database.MigrationOptions{
+		SQLiteDBPath: dbPath,
+	}))
 	db, err := database.OpenSQLite(dbPath, &gorm.Config{
 		NowFunc: func() time.Time { return time.Now().UTC() },
 		Logger:  gormlogger.Default.LogMode(gormlogger.Silent),
@@ -504,6 +507,9 @@ func TestSQLiteUpgradeNormalizesLegacyTimestampsForRewind(t *testing.T) {
 
 	// Upgrade to latest embedded migrations (applying 000056_normalize_utc_timestamps).
 	require.NoError(t, database.RunMigrationsWithOptions("sqlite3://unused", database.MigrationOptions{
+		SQLiteDBPath: dbPath,
+	}))
+	require.NoError(t, database.RunCustomMigrationsWithOptions("sqlite3://unused", database.MigrationOptions{
 		SQLiteDBPath: dbPath,
 	}))
 
