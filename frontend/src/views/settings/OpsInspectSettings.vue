@@ -161,6 +161,15 @@
             {{ formatTime(row.updated_at) }}
           </template>
           <template #operation="{ row }">
+            <t-button
+              v-if="row.workspace_rel_path"
+              variant="text"
+              theme="primary"
+              size="small"
+              @click="openWorkspace(row.workspace_rel_path)"
+            >
+              查看
+            </t-button>
             <t-popconfirm
               content="确认解绑该群当前的 ONES/NPC 上下文？历史本地目录将完整保留。"
               @confirm="handleResetContext(row.chat_id)"
@@ -179,6 +188,7 @@
 
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { MessagePlugin } from 'tdesign-vue-next'
 import {
   getOpsInspectSettings,
@@ -188,6 +198,7 @@ import {
   type OpsIncidentContext,
 } from '@/api/ops-inspect'
 
+const router = useRouter()
 const loading = ref(false)
 const saving = ref(false)
 const loadingContexts = ref(false)
@@ -212,7 +223,7 @@ const contextColumns = [
   { colKey: 'workspace', title: '本地目录', minWidth: 160, ellipsis: true },
   { colKey: 'round_count', title: '排查轮次', width: 84 },
   { colKey: 'updated_at', title: '更新时间', width: 155 },
-  { colKey: 'operation', title: '操作', width: 80, align: 'center' as const },
+  { colKey: 'operation', title: '操作', width: 120, align: 'center' as const },
 ]
 
 function formatTime(raw?: string) {
@@ -304,6 +315,15 @@ async function handleClearPassword() {
     MessagePlugin.error(err?.message || '清空失败')
   } finally {
     saving.value = false
+  }
+}
+
+function openWorkspace(relPath: string) {
+  const parts = relPath.split('/').filter(Boolean)
+  if (parts.length === 2) {
+    void router.push(`/platform/ops-workspaces/${encodeURIComponent(parts[0])}/${encodeURIComponent(parts[1])}`)
+  } else {
+    void router.push('/platform/ops-workspaces')
   }
 }
 

@@ -2230,12 +2230,20 @@ func registerIMService(imService *imPkg.Service, cleaner interfaces.ResourceClea
 	})
 }
 
-func wireOpsInspect(svc *opsinspect.Service, imService *imPkg.Service, agentSvc interfaces.AgentService) {
+func wireOpsInspect(
+	svc *opsinspect.Service,
+	imService *imPkg.Service,
+	agentSvc interfaces.AgentService,
+	sessionHandler *session.Handler,
+) {
 	if imService != nil {
 		imService.SetOpsInspectService(svc)
 	}
 	if setter, ok := agentSvc.(interface{ SetOpsInspectService(*opsinspect.Service) }); ok {
 		setter.SetOpsInspectService(svc)
+	}
+	if sessionHandler != nil {
+		sessionHandler.SetOpsInspectService(svc)
 	}
 }
 

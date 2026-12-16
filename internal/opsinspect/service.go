@@ -603,6 +603,16 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 		Kind:    "chat",
 		Content: redacted,
 	})
+	if strings.TrimSpace(req.SessionID) != "" {
+		_ = s.fs.LinkSessionToTicket(inc.ProjectName, inc.TicketNo, TicketSessionLink{
+			SessionID: req.SessionID,
+			UserID:    req.UserID,
+			AgentID:   req.AgentID,
+			BotRole:   mode,
+			Source:    "wecom",
+			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		})
+	}
 
 	traceID := fmt.Sprintf("%s_%s", time.Now().Format("20060102_150405"), uuid.NewString()[:8])
 	tc := &TurnContext{
@@ -650,10 +660,17 @@ func (s *Service) RecordAssistantTurn(ctx context.Context, tc *TurnContext, assi
 		return nil
 	}
 
-	// Reload latest context so concurrent QA turns aren't overwritten.
-	inc, err := s.GetContext(ctx, tc.TenantID, tc.ChatID)
-	if err != nil || inc == nil {
-		inc = tc.Context
+	// Reload latest context only when the group is still actively bound to this exact ticket.
+	// When continuing a historical ticket from Web UI after the group switched tickets,
+	// we persist to the ticket's own local directory without overwriting the group's new DB binding.
+	inc := tc.Context
+	sameActiveBinding := false
+	if tc.ChatID != "" {
+		if active, err := s.GetContext(ctx, tc.TenantID, tc.ChatID); err == nil && active != nil &&
+			strings.EqualFold(active.TicketNo, tc.Context.TicketNo) {
+			inc = active
+			sameActiveBinding = true
+		}
 	}
 	inc.RoundCount++
 
@@ -680,7 +697,10 @@ func (s *Service) RecordAssistantTurn(ctx context.Context, tc *TurnContext, assi
 
 	_, _ = s.fs.SaveReport(inc.ProjectName, inc.TicketNo, inc.RoundCount, tc.TraceID, fullReport)
 	_, _, _ = s.fs.EnsureTicketDir(inc)
-	return s.upsertContext(ctx, inc)
+	if sameActiveBinding {
+		return s.upsertContext(ctx, inc)
+	}
+	return nil
 }
 
 // BuildSystemPrompt builds the role-specific system prompt extension for qa_only or remote_debug.

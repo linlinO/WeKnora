@@ -5,8 +5,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// RegisterOpsInspectRoutes registers JWT tenant-admin endpoints for ops-inspection
-// SSH default credentials and bound group ONES/NPC contexts.
+// RegisterOpsInspectRoutes registers:
+// 1. JWT tenant-admin endpoints for SSH default credentials & group context resets.
+// 2. Workspace member endpoints for browsing persisted <Project>/<Ticket> histories
+//    and continuing conversations in WeKnora Web chat sessions.
 func RegisterOpsInspectRoutes(r *gin.RouterGroup, h *handler.OpsInspectHandler, g *rbacGuards) {
 	if h == nil {
 		return
@@ -17,5 +19,14 @@ func RegisterOpsInspectRoutes(r *gin.RouterGroup, h *handler.OpsInspectHandler, 
 		adminGroup.PUT("/settings", h.UpdateSettings)
 		adminGroup.GET("/contexts", h.ListContexts)
 		adminGroup.POST("/contexts/:chat_id/reset", h.ResetContext)
+	}
+
+	wsGroup := r.Group("/ops-inspect", g.Viewer())
+	{
+		wsGroup.GET("/workspaces", h.ListWorkspaces)
+		wsGroup.GET("/workspaces/:project/:ticket", h.GetWorkspaceDetail)
+		wsGroup.GET("/workspaces/:project/:ticket/reports/:file", h.GetWorkspaceReport)
+		wsGroup.POST("/workspaces/:project/:ticket/review", h.AppendWorkspaceReview)
+		wsGroup.POST("/workspaces/:project/:ticket/continue-session", h.ContinueWorkspaceSession)
 	}
 }

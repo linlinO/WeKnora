@@ -117,6 +117,18 @@ const router = createRouter({
           meta: { requiresInit: true, requiresAuth: true, requiresWorkspaceAdmin: true },
         },
         {
+          path: 'ops-workspaces',
+          name: 'opsWorkspaces',
+          component: () => import('../views/ops/OpsWorkspaces.vue'),
+          meta: { requiresInit: true, requiresAuth: true },
+        },
+        {
+          path: 'ops-workspaces/:project/:ticket',
+          name: 'opsWorkspaceDetail',
+          component: () => import('../views/ops/OpsWorkspaces.vue'),
+          meta: { requiresInit: true, requiresAuth: true },
+        },
+        {
           path: "tenant",
           redirect: "/platform/settings"
         },

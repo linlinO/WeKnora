@@ -1641,6 +1641,9 @@ func (h *Handler) executeQA(reqCtx *qaRequestContext, mode qaMode, generateTitle
 		// Run VLM image analysis if applicable
 		h.runVLMAnalysisIfNeeded(streamCtx, reqCtx, mode)
 
+		// Attach ops-workspace ONES/NPC TurnContext when continuing a persisted ticket on Web.
+		streamCtx.asyncCtx = h.attachOpsWorkspaceTurn(streamCtx.asyncCtx, reqCtx, mode)
+
 		// Build QA request and invoke the appropriate service
 		qaReq := reqCtx.buildQARequest()
 
@@ -2339,6 +2342,7 @@ func (h *Handler) completeAssistantMessage(
 	if userQuery != "" {
 		go h.recordTurnMemory(bgCtx, assistantMessage, userQuery, userMessageID)
 	}
+	go h.recordOpsWorkspaceReply(bgCtx, assistantMessage.Content)
 	return nil
 }
 

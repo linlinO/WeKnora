@@ -94,7 +94,7 @@
                         :class="['menu_item', item.childrenPath && item.childrenPath == currentpath ? 'menu_item_c_active' : isMenuItemActive(item.path) ? 'menu_item_active' : '']">
                         <div class="menu_item-box">
                             <div class="menu_icon" :class="`menu_icon--${item.icon}`">
-                                <t-icon v-if="item.icon === 'feedback' || item.icon === 'insights'" :name="item.icon === 'insights' ? 'chart-bar' : 'thumb-up'" size="20px" />
+                                <t-icon v-if="item.icon === 'feedback' || item.icon === 'insights' || item.icon === 'ops-workspaces'" :name="item.icon === 'insights' ? 'chart-bar' : item.icon === 'ops-workspaces' ? 'folder-open' : 'thumb-up'" size="20px" />
                                 <img v-else class="icon"
                                     :src="getImgSrc(item.icon == 'zhishiku' ? knowledgeIcon : item.icon == 'agent' ? agentIcon : item.icon == 'artifact' ? artifactIcon : item.icon == 'automation' ? automationIcon : item.icon == 'toolbox' ? toolboxIcon : item.icon == 'organization' ? organizationIcon : item.icon == 'logout' ? logoutIcon : item.icon == 'setting' ? settingIcon : prefixIcon)"
                                     alt="">
@@ -471,6 +471,8 @@ const isMenuItemActive = (itemPath: string): boolean => {
             return currentRoute === 'organizationList';
         case 'answer-feedback':
             return currentRoute === 'answerFeedback' || currentRoute === 'answerFeedbackDetail';
+        case 'ops-workspaces':
+            return currentRoute === 'opsWorkspaces' || currentRoute === 'opsWorkspaceDetail';
         case 'qa-insights':
             return currentRoute === 'qaInsights' || currentRoute === 'qaInsightTopic' || currentRoute === 'qaInsightDetail';
         case 'creatChat':
@@ -499,7 +501,7 @@ const getIconActiveState = (itemPath: string) => {
 };
 
 // 分离上下两部分菜单（使用 visibleMenuArr 以便 lite 模式过滤 logout）
-const TOP_MENU_PATHS = new Set(['creatChat', 'knowledge-bases', 'artifacts', 'agents', 'automations', 'toolbox', 'organizations', 'answer-feedback', 'qa-insights']);
+const TOP_MENU_PATHS = new Set(['creatChat', 'knowledge-bases', 'artifacts', 'agents', 'automations', 'toolbox', 'organizations', 'ops-workspaces', 'answer-feedback', 'qa-insights']);
 
 const topMenuItems = computed<MenuItem[]>(() => {
     return (visibleMenuArr.value as unknown as MenuItem[]).filter((item: MenuItem) => TOP_MENU_PATHS.has(item.path));
@@ -1206,6 +1208,8 @@ const handleMenuClick = async (path: string) => {
         }
     } else if (path === 'agents') {
         router.push('/platform/agents')
+    } else if (path === 'ops-workspaces') {
+        router.push('/platform/ops-workspaces')
     } else if (path === 'answer-feedback') {
         router.push('/platform/answer-feedback')
     } else if (path === 'qa-insights') {

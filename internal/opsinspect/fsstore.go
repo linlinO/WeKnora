@@ -41,26 +41,37 @@ type ProjectFileMeta struct {
 	UpdatedAt   string `json:"updated_at"`
 }
 
+// TicketSessionLink tracks WeCom and Web sessions associated with one ticket workspace.
+type TicketSessionLink struct {
+	SessionID string `json:"session_id"`
+	UserID    string `json:"user_id,omitempty"`
+	AgentID   string `json:"agent_id,omitempty"`
+	BotRole   string `json:"bot_role,omitempty"` // qa_only | remote_debug
+	Source    string `json:"source"`             // wecom | web
+	UpdatedAt string `json:"updated_at"`
+}
+
 // IncidentFileSnapshot is stored in <root>/<project>/<ticket>/incident.json.
 // SSH passwords are NEVER written to this file.
 type IncidentFileSnapshot struct {
-	TenantID         uint64   `json:"tenant_id"`
-	ChatID           string   `json:"chat_id"`
-	ProjectName      string   `json:"project_name"`
-	TicketNo         string   `json:"ticket_no"`
-	ONES             ONESInfo `json:"ones"`
-	Endpoint         string   `json:"endpoint,omitempty"`
-	AccessViaNPC     bool     `json:"access_via_npc,omitempty"`
-	DeployMode       string   `json:"deploy_mode,omitempty"`
-	Modules          []string `json:"modules,omitempty"`
-	DeviceOrPoint    string   `json:"device_or_point,omitempty"`
-	Problem          string   `json:"problem,omitempty"`
-	Requirement      string   `json:"requirement,omitempty"`
-	ExtraNotes       []string `json:"extra_notes,omitempty"`
-	LastCommands     []string `json:"last_commands,omitempty"`
-	RoundCount       int      `json:"round_count"`
-	WorkspaceRelPath string   `json:"workspace_rel_path"`
-	UpdatedAt        string   `json:"updated_at"`
+	TenantID         uint64              `json:"tenant_id"`
+	ChatID           string              `json:"chat_id"`
+	ProjectName      string              `json:"project_name"`
+	TicketNo         string              `json:"ticket_no"`
+	ONES             ONESInfo            `json:"ones"`
+	Endpoint         string              `json:"endpoint,omitempty"`
+	AccessViaNPC     bool                `json:"access_via_npc,omitempty"`
+	DeployMode       string              `json:"deploy_mode,omitempty"`
+	Modules          []string            `json:"modules,omitempty"`
+	DeviceOrPoint    string              `json:"device_or_point,omitempty"`
+	Problem          string              `json:"problem,omitempty"`
+	Requirement      string              `json:"requirement,omitempty"`
+	ExtraNotes       []string            `json:"extra_notes,omitempty"`
+	LastCommands     []string            `json:"last_commands,omitempty"`
+	RoundCount       int                 `json:"round_count"`
+	WorkspaceRelPath string              `json:"workspace_rel_path"`
+	SessionLinks     []TicketSessionLink `json:"session_links,omitempty"`
+	UpdatedAt        string              `json:"updated_at"`
 }
 
 // FSStore persists ticket interactions locally under <root>/<project>/<ticket_no>/.
@@ -150,6 +161,15 @@ func (s *FSStore) EnsureTicketDir(ctx *OpsIncidentContext) (string, string, erro
 	}
 	_ = writeJSONAtomic(projMetaPath, projMeta)
 
+	incPath := filepath.Join(absDir, "incident.json")
+	var existingLinks []TicketSessionLink
+	if raw, err := os.ReadFile(incPath); err == nil {
+		var prev IncidentFileSnapshot
+		if json.Unmarshal(raw, &prev) == nil {
+			existingLinks = prev.SessionLinks
+		}
+	}
+
 	snap := IncidentFileSnapshot{
 		TenantID:         ctx.TenantID,
 		ChatID:           ctx.ChatID,
@@ -167,9 +187,10 @@ func (s *FSStore) EnsureTicketDir(ctx *OpsIncidentContext) (string, string, erro
 		LastCommands:     ctx.LastCommands,
 		RoundCount:       ctx.RoundCount,
 		WorkspaceRelPath: relPath,
+		SessionLinks:     existingLinks,
 		UpdatedAt:        now,
 	}
-	if err := writeJSONAtomic(filepath.Join(absDir, "incident.json"), snap); err != nil {
+	if err := writeJSONAtomic(incPath, snap); err != nil {
 		return "", "", err
 	}
 	return absDir, relPath, nil

@@ -37,6 +37,7 @@ export const useMenuStore = defineStore('menuStore', () => {
     { title: '', titleKey: 'menu.automations', icon: 'automation', path: 'automations' },
     { title: '', titleKey: 'toolbox.title', icon: 'toolbox', path: 'toolbox' },
     { title: '', titleKey: 'menu.organizations', icon: 'organization', path: 'organizations', requiredCapability: 'organizations' },
+    { title: '运维项目', icon: 'ops-workspaces', path: 'ops-workspaces' },
     { title: '回答反馈', icon: 'feedback', path: 'answer-feedback' },
     { title: '问答统计', icon: 'insights', path: 'qa-insights' },
     { title: '', titleKey: 'menu.settings', icon: 'setting', path: 'settings' },

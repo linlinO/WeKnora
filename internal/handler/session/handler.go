@@ -12,6 +12,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/infrastructure/docparser"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/opsinspect"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	secutils "github.com/Tencent/WeKnora/internal/utils"
@@ -84,7 +85,8 @@ type Handler struct {
 	// hostModes switches the Lite host approval mode. Nil outside Lite.
 	hostModes HostApprovalModes
 	// sessionSecrets stores write-only secrets for MCP dynamic headers.
-	sessionSecrets *service.SessionSecretService
+	sessionSecrets    *service.SessionSecretService
+	opsInspectService *opsinspect.Service
 }
 
 // NewHandler creates a new instance of Handler with all necessary dependencies
