@@ -729,7 +729,7 @@ func (c *LongConnClient) convertMixedMessage(msg *botMessage, chatID string, cha
 	// prepareIMAttachments downloads the image and fileMessageQAContent keeps
 	// msg.Content as the query, so dropping the image here would silently
 	// blind the model for the most common mixed-message shape ("这是什么？" + screenshot).
-	if firstImageURL != "" || imageCount > 0 {
+	if firstImageURL != "" || (imageCount > 0 && len(textParts) > 0) {
 		incoming := &im.IncomingMessage{
 			Platform:    im.PlatformWeCom,
 			MessageType: im.MessageTypeImage,

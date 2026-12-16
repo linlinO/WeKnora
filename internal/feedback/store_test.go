@@ -19,8 +19,8 @@ func testDB(t *testing.T) *gorm.DB {
 	}
 	sqlDB, _ := db.DB()
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	for _, file := range []string{"000028_answer_feedback.up.sql", "000029_im_answer_feedback.up.sql"} {
-		sql, err := os.ReadFile(filepath.Join("../../migrations/sqlite", file))
+	for _, file := range []string{"000001_answer_feedback.up.sql", "000002_im_answer_feedback.up.sql"} {
+		sql, err := os.ReadFile(filepath.Join("../../migrations/custom/sqlite", file))
 		if err != nil {
 			t.Fatal(err)
 		}
