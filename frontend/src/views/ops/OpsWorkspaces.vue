@@ -5,7 +5,7 @@
         <div class="sidebar-title-row">
           <div>
             <h1>运维项目目录</h1>
-            <p class="sidebar-sub" :title="workspaceRoot">按 &lt;项目&gt;/&lt;单号&gt; 持久化历史记录</p>
+            <p class="sidebar-sub" :title="workspaceRoot">按 &lt;项目&gt;/&lt;群会话&gt; 持久化历史记录</p>
           </div>
           <t-button variant="text" size="small" :loading="loadingTree" @click="loadTree">
             <template #icon><t-icon name="refresh" /></template>
@@ -49,10 +49,17 @@
                 @click="selectTicket(tk.project_slug, tk.ticket_slug)"
               >
                 <div class="ticket-top">
-                  <span class="ticket-no">{{ tk.ticket_no }}</span>
+                  <span class="ticket-no" :title="tk.group_name || tk.title || tk.ticket_no">
+                    {{ tk.group_name || tk.title || tk.ticket_no }}
+                  </span>
                   <t-tag v-if="tk.endpoint" size="small" theme="primary" variant="light">NPC</t-tag>
                 </div>
-                <div v-if="tk.title || tk.problem" class="ticket-title">{{ tk.title || tk.problem }}</div>
+                <div v-if="tk.ticket_no && tk.ticket_no !== (tk.group_name || tk.title)" class="ticket-title">
+                  {{ tk.ticket_no }}
+                </div>
+                <div v-else-if="tk.problem && tk.problem !== (tk.group_name || tk.title)" class="ticket-title">
+                  {{ tk.problem }}
+                </div>
                 <div class="ticket-meta">
                   <span>{{ tk.message_count }} 条消息</span>
                   <span v-if="tk.round_count > 0">· {{ tk.round_count }} 轮排查</span>
@@ -80,7 +87,7 @@
                 <t-icon name="folder" size="14px" />
                 <span>{{ detail.snapshot.project_name }}</span>
                 <span class="sep">/</span>
-                <strong>{{ detail.snapshot.ticket_no }}</strong>
+                <strong>{{ detail.snapshot.group_name || detail.snapshot.ones?.group_name || detail.snapshot.ones?.title || detail.snapshot.ticket_no }}</strong>
                 <t-tag v-if="detail.snapshot.ones?.status" size="small" variant="light">
                   {{ detail.snapshot.ones.status }}
                 </t-tag>
@@ -89,10 +96,11 @@
                 </t-tag>
               </div>
               <h2 class="ticket-heading">
-                {{ detail.snapshot.ones?.title || detail.snapshot.problem || detail.snapshot.ticket_no }}
+                {{ detail.snapshot.group_name || detail.snapshot.ones?.group_name || detail.snapshot.ones?.title || detail.snapshot.problem || detail.snapshot.ticket_no }}
               </h2>
               <div class="meta-line">
                 <span>目录：<code>{{ detail.snapshot.workspace_rel_path }}</code></span>
+                <span v-if="detail.snapshot.ticket_no">单号：<code>{{ detail.snapshot.ticket_no }}</code></span>
                 <span v-if="detail.snapshot.ones?.assignee">负责人：{{ detail.snapshot.ones.assignee }}</span>
                 <span v-if="detail.snapshot.ones?.url">
                   <a :href="detail.snapshot.ones.url" target="_blank" rel="noopener noreferrer">ONES 工单链接 ↗</a>

@@ -56,6 +56,7 @@ export interface TicketWorkspaceSummary {
   project_name: string
   ticket_slug: string
   ticket_no: string
+  group_name?: string
   title?: string
   status?: string
   endpoint?: string
@@ -82,6 +83,7 @@ export interface ProjectWorkspaceNode {
 export interface OpsONESInfo {
   ticket_no?: string
   title?: string
+  group_name?: string
   project?: string
   status?: string
   assignee?: string
@@ -94,6 +96,7 @@ export interface IncidentFileSnapshot {
   chat_id?: string
   project_name: string
   ticket_no: string
+  group_name?: string
   ones: OpsONESInfo
   endpoint?: string
   access_via_npc?: boolean

@@ -47,6 +47,7 @@ type TicketWorkspaceSummary struct {
 	ProjectName      string              `json:"project_name"`
 	TicketSlug       string              `json:"ticket_slug"`
 	TicketNo         string              `json:"ticket_no"`
+	GroupName        string              `json:"group_name,omitempty"`
 	Title            string              `json:"title,omitempty"`
 	Status           string              `json:"status,omitempty"`
 	Endpoint         string              `json:"endpoint,omitempty"`
@@ -100,7 +101,8 @@ type ContinueSessionResult struct {
 	SeededCount int    `json:"seeded_count"`
 }
 
-// WebTurnRequest carries metadata for a Web chat turn running inside an ops-workspace-bound session.
+// WebTurnRequest carries metadata for a Web chat turn running inside an ops-workspace-bound
+// or ops-agent-enabled Web session.
 type WebTurnRequest struct {
 	TenantID        uint64
 	SessionID       string
@@ -112,6 +114,7 @@ type WebTurnRequest struct {
 	IsAgentMode     bool
 	KnowledgeBaseID string
 	Query           string
+	HistoryMessages []string // Optional recent user messages (oldest first) for backfilling SSH/NPC context
 }
 
 func (s *FSStore) resolveSlugDir(projectSlug, ticketSlug string) (string, error) {
@@ -255,9 +258,13 @@ func (s *FSStore) ListProjectWorkspaces(tenantID uint64, query string) ([]Projec
 			if snap.TicketNo == "" {
 				snap.TicketNo = ticketSlug
 			}
+			groupName := strings.TrimSpace(snap.GroupName)
+			if groupName == "" {
+				groupName = strings.TrimSpace(snap.ONES.GroupName)
+			}
 			if q != "" {
 				hay := strings.ToLower(strings.Join([]string{
-					snap.ProjectName, snap.TicketNo, snap.ONES.Title, snap.Problem, snap.Endpoint, projSlug, ticketSlug,
+					snap.ProjectName, snap.TicketNo, groupName, snap.ONES.Title, snap.Problem, snap.Endpoint, projSlug, ticketSlug,
 				}, " "))
 				if !strings.Contains(hay, q) {
 					continue
@@ -284,6 +291,7 @@ func (s *FSStore) ListProjectWorkspaces(tenantID uint64, query string) ([]Projec
 				ProjectName:      snap.ProjectName,
 				TicketSlug:       ticketSlug,
 				TicketNo:         snap.TicketNo,
+				GroupName:        groupName,
 				Title:            snap.ONES.Title,
 				Status:           snap.ONES.Status,
 				Endpoint:         snap.Endpoint,
@@ -438,7 +446,7 @@ func (s *Service) AppendWorkspaceReview(_ context.Context, tenantID uint64, proj
 	if err != nil {
 		return "", err
 	}
-	return s.fs.AppendReview(detail.Snapshot.ProjectName, detail.Snapshot.TicketNo, nonEmpty(sender, "Web成员"), note)
+	return s.fs.AppendReview(detail.ProjectSlug, detail.TicketSlug, nonEmpty(sender, "Web成员"), note)
 }
 
 // ContinueInWebSession opens (or creates and seeds with WeCom/local history) a Web-owned
@@ -549,9 +557,18 @@ func (s *Service) ContinueInWebSession(
 	}
 
 	// Create a new Web-owned session tagged with ops-workspace:<projectSlug>/<ticketSlug>.
-	title := fmt.Sprintf("[%s / %s]", snap.ProjectName, snap.TicketNo)
-	if strings.TrimSpace(snap.ONES.Title) != "" {
-		title += " " + strings.TrimSpace(snap.ONES.Title)
+	// Prefer the group session name (or ticket title) so each WeCom group appears as a clean standalone session.
+	title := strings.TrimSpace(snap.GroupName)
+	if title == "" {
+		title = strings.TrimSpace(snap.ONES.GroupName)
+	}
+	if title == "" {
+		title = strings.TrimSpace(snap.ONES.Title)
+	}
+	if title == "" {
+		title = fmt.Sprintf("[%s / %s]", snap.ProjectName, snap.TicketNo)
+	} else if snap.ProjectName != "" && !strings.Contains(strings.ToUpper(title), strings.ToUpper(snap.ProjectName)) {
+		title = fmt.Sprintf("[%s] %s", snap.ProjectName, title)
 	}
 	newSess := &types.Session{
 		TenantID:         tenantID,
@@ -634,51 +651,108 @@ func seedWebSessionMessages(ctx context.Context, msgSvc interfaces.MessageServic
 	return seeded
 }
 
-// PrepareWebTurn binds an ops-workspace Web chat turn to its persisted <project>/<ticket>/
-// context and appends the Web user message to messages.jsonl. Returns (nil, nil) if the
-// session is not an ops-workspace continuation session.
+// PrepareWebTurn binds an ops-workspace Web chat turn (or standalone ops-agent Web chat turn)
+// to its persisted ONES/NPC/SSH context, parses any inline/historical SSH credentials from the
+// conversation, and appends the redacted Web user message to messages.jsonl when applicable.
+// Returns (nil, nil) if the session is neither an ops-workspace session nor using an ops-enabled agent.
 func (s *Service) PrepareWebTurn(ctx context.Context, req WebTurnRequest) (*TurnContext, error) {
-	if s == nil || s.fs == nil {
+	if s == nil {
 		return nil, nil
 	}
-	projSlug, ticketSlug, ok := ParseSessionWorkspaceMarker(req.SessionDesc)
-	if !ok {
+	projSlug, ticketSlug, isWorkspace := ParseSessionWorkspaceMarker(req.SessionDesc)
+	agentPolicy := ResolvePolicy(req.AgentOpsMode, req.AgentOpsPolicy)
+	if !isWorkspace && !agentPolicy.Enabled {
 		return nil, nil
 	}
-	detail, err := s.fs.LoadTicketDetail(req.TenantID, projSlug, ticketSlug)
-	if err != nil {
-		return nil, err
+	if isWorkspace && s.fs == nil {
+		return nil, nil
 	}
-	snap := detail.Snapshot
 
-	inc := &OpsIncidentContext{
-		TenantID:         req.TenantID,
-		ChatID:           snap.ChatID,
-		ChatType:         "group",
-		ProjectName:      snap.ProjectName,
-		TicketNo:         snap.TicketNo,
-		ONES:             snap.ONES,
-		Endpoint:         snap.Endpoint,
-		AccessViaNPC:     snap.AccessViaNPC,
-		DeployMode:       nonEmpty(snap.DeployMode, "single"),
-		Modules:          snap.Modules,
-		DeviceOrPoint:    snap.DeviceOrPoint,
-		Problem:          snap.Problem,
-		Requirement:      snap.Requirement,
-		ExtraNotes:       snap.ExtraNotes,
-		LastCommands:     snap.LastCommands,
-		RoundCount:       snap.RoundCount,
-		WorkspaceRelPath: snap.WorkspaceRelPath,
-		Status:           "active",
+	webChatKey := ""
+	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+		webChatKey = "web:" + sid
 	}
-	// If this group is still actively bound to the same ticket in DB, inherit any inline encrypted SSH override.
-	if snap.ChatID != "" {
-		if active, err := s.GetContext(ctx, req.TenantID, snap.ChatID); err == nil && active != nil &&
-			strings.EqualFold(active.TicketNo, snap.TicketNo) {
-			inc.SSHUser = active.SSHUser
-			inc.SSHPasswordEnc = active.SSHPasswordEnc
+
+	var inc *OpsIncidentContext
+	var activeGroupBinding *OpsIncidentContext
+
+	if isWorkspace {
+		detail, err := s.fs.LoadTicketDetail(req.TenantID, projSlug, ticketSlug)
+		if err != nil {
+			return nil, err
+		}
+		snap := detail.Snapshot
+
+		inc = &OpsIncidentContext{
+			TenantID:         req.TenantID,
+			ChatID:           snap.ChatID,
+			ChatType:         "group",
+			ProjectName:      snap.ProjectName,
+			TicketNo:         snap.TicketNo,
+			ONES:             snap.ONES,
+			Endpoint:         snap.Endpoint,
+			AccessViaNPC:     snap.AccessViaNPC,
+			DeployMode:       nonEmpty(snap.DeployMode, "single"),
+			Modules:          snap.Modules,
+			DeviceOrPoint:    snap.DeviceOrPoint,
+			Problem:          snap.Problem,
+			Requirement:      snap.Requirement,
+			ExtraNotes:       snap.ExtraNotes,
+			LastCommands:     snap.LastCommands,
+			RoundCount:       snap.RoundCount,
+			WorkspaceRelPath: snap.WorkspaceRelPath,
+			Status:           "active",
+		}
+		// If this group is still actively bound to the same ticket in DB, inherit any inline encrypted SSH override.
+		if snap.ChatID != "" {
+			if active, err := s.GetContext(ctx, req.TenantID, snap.ChatID); err == nil && active != nil &&
+				strings.EqualFold(active.TicketNo, snap.TicketNo) {
+				activeGroupBinding = active
+				if strings.TrimSpace(active.SSHUser) != "" {
+					inc.SSHUser = active.SSHUser
+				}
+				if strings.TrimSpace(active.SSHPasswordEnc) != "" {
+					inc.SSHPasswordEnc = active.SSHPasswordEnc
+				}
+			}
+		}
+		// Inherit any Web-session-scoped overrides (e.g. credentials/endpoint pasted in an earlier Web turn).
+		if webChatKey != "" {
+			if webSaved, err := s.GetContext(ctx, req.TenantID, webChatKey); err == nil && webSaved != nil {
+				if strings.TrimSpace(webSaved.Endpoint) != "" {
+					inc.Endpoint = preferEndpointWithPort(webSaved.Endpoint, inc.Endpoint)
+				}
+				if strings.TrimSpace(webSaved.SSHUser) != "" {
+					inc.SSHUser = webSaved.SSHUser
+				}
+				if strings.TrimSpace(webSaved.SSHPasswordEnc) != "" {
+					inc.SSHPasswordEnc = webSaved.SSHPasswordEnc
+				}
+			}
+		}
+	} else {
+		if webChatKey != "" {
+			if existing, err := s.GetContext(ctx, req.TenantID, webChatKey); err == nil && existing != nil {
+				inc = existing
+			}
+		}
+		if inc == nil {
+			inc = &OpsIncidentContext{
+				ID:         uuid.NewString(),
+				TenantID:   req.TenantID,
+				ChatID:     webChatKey,
+				ChatType:   "web",
+				DeployMode: "single",
+				Status:     "active",
+			}
 		}
 	}
+
+	// Recover SSH/NPC context from prior unredacted messages in the session if missing,
+	// then overlay any NPC/SSH/ONES fields provided in the current Web query.
+	histChanged, histNonSecret := backfillIncidentFromHistory(inc, req.HistoryMessages)
+	parsed := ParseMessage(req.Query)
+	curChanged, curNonSecret := mergeParsedIntoIncident(inc, parsed)
 
 	mode := NormalizeOpsMode(req.AgentOpsMode)
 	if mode == OpsModeNone {
@@ -691,9 +765,42 @@ func (s *Service) PrepareWebTurn(ctx context.Context, req WebTurnRequest) (*Turn
 	policy := ResolvePolicy(mode, req.AgentOpsPolicy)
 	effectiveRole := policy.EffectiveBotRole()
 
+	if (histChanged || curChanged) && s.db != nil {
+		if !isWorkspace {
+			if inc.ChatID != "" && (inc.ONES.HasContext() || inc.Endpoint != "" || inc.Problem != "" || inc.SSHUser != "" || inc.SSHPasswordEnc != "") {
+				if policy.PersistWorkspace && s.fs != nil && inc.HasDirectoryKeys() {
+					if _, relPath, dirErr := s.fs.EnsureTicketDir(inc); dirErr == nil {
+						inc.WorkspaceRelPath = relPath
+					}
+				}
+				_ = s.upsertContext(ctx, inc)
+			}
+		} else {
+			if webChatKey != "" {
+				webCopy := *inc
+				webCopy.ID = ""
+				webCopy.ChatID = webChatKey
+				webCopy.ChatType = "web"
+				_ = s.upsertContext(ctx, &webCopy)
+			}
+			if activeGroupBinding != nil {
+				activeGroupBinding.Endpoint = inc.Endpoint
+				activeGroupBinding.AccessViaNPC = inc.AccessViaNPC
+				activeGroupBinding.SSHUser = inc.SSHUser
+				activeGroupBinding.SSHPasswordEnc = inc.SSHPasswordEnc
+				activeGroupBinding.DeployMode = inc.DeployMode
+				_ = s.upsertContext(ctx, activeGroupBinding)
+			}
+			if (histNonSecret || curNonSecret) && policy.PersistWorkspace && s.fs != nil && inc.HasDirectoryKeys() {
+				_, _, _ = s.fs.EnsureTicketDir(inc)
+			}
+		}
+	}
+
 	redacted := strings.TrimSpace(RedactInlineCredentials(req.Query))
-	if policy.PersistWorkspace && redacted != "" && inc.ONES.HasDirectoryKeys() {
-		_ = s.fs.AppendMessage(inc.ProjectName, inc.TicketNo, MessageRecord{
+	if policy.PersistWorkspace && s.fs != nil && redacted != "" && inc.HasDirectoryKeys() {
+		pKey, sKey := inc.WorkspaceDirKeys()
+		_ = s.fs.AppendMessage(pKey, sKey, MessageRecord{
 			Role:    "user",
 			BotRole: effectiveRole,
 			Sender:  "Web:" + nonEmpty(req.UserID, "user"),

@@ -184,6 +184,17 @@ func (s *Service) handleOpsInspectGate(
 		kbID = customAgent.Config.KnowledgeBases[0]
 	}
 
+	var historyMessages []string
+	if s.messageService != nil && strings.TrimSpace(sessionID) != "" {
+		if recent, histErr := s.messageService.GetRecentUserMessages(ctx, sessionID, 20); histErr == nil {
+			for _, m := range recent {
+				if m != nil && m.Content != "" {
+					historyMessages = append(historyMessages, m.Content)
+				}
+			}
+		}
+	}
+
 	res, err := s.opsInspect.PrepareIMTurn(ctx, opsinspect.PrepareRequest{
 		TenantID:        channel.TenantID,
 		ChatID:          msg.ChatID,
@@ -198,6 +209,7 @@ func (s *Service) handleOpsInspectGate(
 		OpsPolicy:       customAgent.Config.OpsPolicy,
 		Content:         msg.Content,
 		QuoteContent:    quoteContent,
+		HistoryMessages: historyMessages,
 	})
 	if err != nil {
 		logger.Errorf(ctx, "[IM][OpsInspect] PrepareIMTurn failed: %v", err)
@@ -221,8 +233,26 @@ func (s *Service) handleOpsInspectGate(
 	if res.RedactedContent != "" {
 		msg.Content = res.RedactedContent
 	}
+	if msg.Quote != nil && msg.Quote.Content != "" {
+		msg.Quote.Content = opsinspect.RedactInlineCredentials(msg.Quote.Content)
+	}
 	if res.TurnCtx != nil {
 		ctx = opsinspect.WithTurnContext(ctx, res.TurnCtx)
+		// Keep the WeCom group session titled with the bound group/ticket name rather than a generic placeholder.
+		if s.sessionService != nil && strings.TrimSpace(sessionID) != "" && res.TurnCtx.Context != nil {
+			if displayTitle := strings.TrimSpace(res.TurnCtx.Context.SessionDisplayName()); displayTitle != "" {
+				if sess, getErr := s.sessionService.GetSession(ctx, sessionID); getErr == nil && sess != nil {
+					if sess.Title != displayTitle {
+						runes := []rune(displayTitle)
+						if len(runes) > 100 {
+							displayTitle = string(runes[:100])
+						}
+						sess.Title = displayTitle
+						_ = s.sessionService.UpdateSession(ctx, sess)
+					}
+				}
+			}
+		}
 	}
 	return ctx, false, nil
 }

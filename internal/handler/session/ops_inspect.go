@@ -21,9 +21,7 @@ func (h *Handler) attachOpsWorkspaceTurn(ctx context.Context, reqCtx *qaRequestC
 	if h == nil || h.opsInspectService == nil || reqCtx == nil || reqCtx.session == nil {
 		return ctx
 	}
-	if _, _, ok := opsinspect.ParseSessionWorkspaceMarker(reqCtx.session.Description); !ok {
-		return ctx
-	}
+	_, _, isWorkspace := opsinspect.ParseSessionWorkspaceMarker(reqCtx.session.Description)
 	agentID := ""
 	agentOpsMode := ""
 	var agentOpsPolicy *types.OpsPolicy
@@ -32,9 +30,25 @@ func (h *Handler) attachOpsWorkspaceTurn(ctx context.Context, reqCtx *qaRequestC
 		agentOpsMode = reqCtx.customAgent.Config.OpsMode
 		agentOpsPolicy = reqCtx.customAgent.Config.OpsPolicy
 	}
+	if !isWorkspace && !opsinspect.ResolvePolicy(agentOpsMode, agentOpsPolicy).Enabled {
+		return ctx
+	}
 	kbID := ""
 	if len(reqCtx.knowledgeBaseIDs) > 0 {
 		kbID = reqCtx.knowledgeBaseIDs[0]
+	}
+	var historyMessages []string
+	if h.messageService != nil && reqCtx.session.ID != "" {
+		if recent, err := h.messageService.GetRecentUserMessages(ctx, reqCtx.session.ID, 20); err == nil {
+			for _, m := range recent {
+				if m == nil || (reqCtx.userMessageID != "" && m.ID == reqCtx.userMessageID) {
+					continue
+				}
+				if m.Content != "" {
+					historyMessages = append(historyMessages, m.Content)
+				}
+			}
+		}
 	}
 	tc, err := h.opsInspectService.PrepareWebTurn(ctx, opsinspect.WebTurnRequest{
 		TenantID:        reqCtx.session.TenantID,
@@ -47,6 +61,7 @@ func (h *Handler) attachOpsWorkspaceTurn(ctx context.Context, reqCtx *qaRequestC
 		IsAgentMode:     mode == qaModeAgent,
 		KnowledgeBaseID: kbID,
 		Query:           reqCtx.query,
+		HistoryMessages: historyMessages,
 	})
 	if err != nil {
 		logger.Warnf(ctx, "[OpsInspect] PrepareWebTurn failed for session %s: %v", reqCtx.session.ID, err)
@@ -54,6 +69,9 @@ func (h *Handler) attachOpsWorkspaceTurn(ctx context.Context, reqCtx *qaRequestC
 	}
 	if tc == nil {
 		return ctx
+	}
+	if redacted := opsinspect.RedactInlineCredentials(reqCtx.query); redacted != "" {
+		reqCtx.query = redacted
 	}
 	return opsinspect.WithTurnContext(ctx, tc)
 }

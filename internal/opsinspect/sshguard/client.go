@@ -43,20 +43,21 @@ type ExecuteResult struct {
 }
 
 type ClientOptions struct {
-	Endpoint       string
-	Username       string
-	Password       string
-	DefaultPort    int
-	DeployMode     string
-	AllowedTargets string
-	ConnectTimeout time.Duration
-	CommandTimeout time.Duration
-	MaxOutputChars int
-	MaxCalls       int
-	AuditStatus    string // defaults to OK/ERROR; preflight passes PREFLIGHT
-	CompressLogs   bool
-	CountUsedCalls func() int
-	OnAudit        func(AuditEntry)
+	Endpoint         string
+	Username         string
+	Password         string
+	CredentialSource string // "context" | "default" (diagnostic label only; never includes secret)
+	DefaultPort      int
+	DeployMode       string
+	AllowedTargets   string
+	ConnectTimeout   time.Duration
+	CommandTimeout   time.Duration
+	MaxOutputChars   int
+	MaxCalls         int
+	AuditStatus      string // defaults to OK/ERROR; preflight passes PREFLIGHT
+	CompressLogs     bool
+	CountUsedCalls   func() int
+	OnAudit          func(AuditEntry)
 }
 
 type Client struct {
@@ -231,8 +232,9 @@ func (c *Client) Execute(ctx context.Context, command, node string, hops []strin
 	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
 	if err != nil {
 		_ = rawConn.Close()
-		c.recordAudit(node, route, validated, "ERROR", -1, time.Since(start).Milliseconds(), err.Error())
-		return ExecuteResult{}, fmt.Errorf("SSH 鉴权 %s 失败: %w", addr, err)
+		authHint := formatAuthHint(c.opts.Username, c.opts.CredentialSource)
+		c.recordAudit(node, route, validated, "ERROR", -1, time.Since(start).Milliseconds(), authHint+": "+err.Error())
+		return ExecuteResult{}, fmt.Errorf("SSH 鉴权 %s 失败（%s）: %w", addr, authHint, err)
 	}
 	client := ssh.NewClient(sshConn, chans, reqs)
 	defer client.Close()
@@ -319,4 +321,19 @@ func (c *Client) Execute(ctx context.Context, command, node string, hops []strin
 		}
 	}
 	return res, nil
+}
+
+func formatAuthHint(username, source string) string {
+	user := strings.TrimSpace(username)
+	if user == "" {
+		user = "unknown"
+	}
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "context":
+		return fmt.Sprintf("账号=%s，凭据来源=上下文自定义凭据", user)
+	case "default":
+		return fmt.Sprintf("账号=%s，凭据来源=系统默认凭据；如现场使用独立密码请在对话中补充「账号：xxx 密码：xxx」", user)
+	default:
+		return fmt.Sprintf("账号=%s", user)
+	}
 }

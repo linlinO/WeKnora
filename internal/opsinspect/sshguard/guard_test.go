@@ -110,3 +110,14 @@ func TestMultiHopAndCompressor(t *testing.T) {
 		t.Fatalf("unexpected compression stats=%+v out=%q", stats, out)
 	}
 }
+
+func TestFormatAuthHint(t *testing.T) {
+	ctxHint := formatAuthHint("root", "context")
+	if !strings.Contains(ctxHint, "账号=root") || !strings.Contains(ctxHint, "上下文自定义凭据") {
+		t.Fatalf("unexpected context auth hint: %q", ctxHint)
+	}
+	defHint := formatAuthHint("ops", "default")
+	if !strings.Contains(defHint, "账号=ops") || !strings.Contains(defHint, "系统默认凭据") {
+		t.Fatalf("unexpected default auth hint: %q", defHint)
+	}
+}

@@ -143,4 +143,45 @@ func TestWorkspacesBrowseAndContinueInWebSession(t *testing.T) {
 	if len(detailAfter.Messages) < 4 || detailAfter.Snapshot.RoundCount != 2 {
 		t.Fatalf("expected web turn persisted to workspace, msgs=%d rounds=%d", len(detailAfter.Messages), detailAfter.Snapshot.RoundCount)
 	}
+
+	// 6. Web turn providing custom SSH credentials overrides default password & persists for follow-up turns
+	t.Setenv("SYSTEM_AES_KEY", "12345678901234567890123456789012")
+	_, _ = svc.SaveSettings(ctx, 1, "admin", OpsSettingsUpdateRequest{
+		DefaultSSHUser:     "defaultuser",
+		DefaultSSHPassword: "DefaultOnlyPass!",
+	})
+	webCredTC, err := svc.PrepareWebTurn(ctx, WebTurnRequest{
+		TenantID:     1,
+		SessionID:    webSess.ID,
+		SessionDesc:  webSess.Description,
+		UserID:       "web-user-1",
+		AgentOpsMode: OpsModeRemoteDebug,
+		IsAgentMode:  true,
+		Query:        "1）SSH（徐-3816） 现场设备 182.201.228.130:22\n连接命令：ssh -p 3816 root@192.168.20.157\n地址端口：192.168.20.157:3816\n账号：root\n密码：Shebei123!",
+	})
+	if err != nil || webCredTC == nil {
+		t.Fatalf("PrepareWebTurn with creds failed: tc=%+v err=%v", webCredTC, err)
+	}
+	ep, user, pass, source, _, _, _, _, _, err := svc.resolveSSHParams(ctx, webCredTC)
+	if err != nil || ep != "192.168.20.157:3816" || user != "root" || pass != "Shebei123!" || source != "context" {
+		t.Fatalf("expected context SSH creds from Web turn, got ep=%q user=%q pass=%q source=%q err=%v", ep, user, pass, source, err)
+	}
+
+	// Follow-up Web turn without credentials still inherits the saved custom SSH credentials
+	webFollowTC, err := svc.PrepareWebTurn(ctx, WebTurnRequest{
+		TenantID:     1,
+		SessionID:    webSess.ID,
+		SessionDesc:  webSess.Description,
+		UserID:       "web-user-1",
+		AgentOpsMode: OpsModeRemoteDebug,
+		IsAgentMode:  true,
+		Query:        "再看下磁盘空间",
+	})
+	if err != nil || webFollowTC == nil {
+		t.Fatalf("PrepareWebTurn follow-up failed: tc=%+v err=%v", webFollowTC, err)
+	}
+	ep, user, pass, source, _, _, _, _, _, err = svc.resolveSSHParams(ctx, webFollowTC)
+	if err != nil || ep != "192.168.20.157:3816" || user != "root" || pass != "Shebei123!" || source != "context" {
+		t.Fatalf("expected follow-up Web turn to keep context SSH creds, got ep=%q user=%q pass=%q source=%q err=%v", ep, user, pass, source, err)
+	}
 }

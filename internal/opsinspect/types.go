@@ -32,21 +32,35 @@ func NormalizeOpsMode(raw string) string {
 
 // ONESInfo holds structured ticket metadata extracted from group chat messages or quotes.
 type ONESInfo struct {
-	TicketNo string `json:"ticket_no,omitempty"`
-	Title    string `json:"title,omitempty"`
-	Project  string `json:"project,omitempty"`
-	Status   string `json:"status,omitempty"`
-	Assignee string `json:"assignee,omitempty"`
-	Reporter string `json:"reporter,omitempty"`
-	URL      string `json:"url,omitempty"`
+	TicketNo  string `json:"ticket_no,omitempty"`
+	Title     string `json:"title,omitempty"`
+	GroupName string `json:"group_name,omitempty"`
+	Project   string `json:"project,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Assignee  string `json:"assignee,omitempty"`
+	Reporter  string `json:"reporter,omitempty"`
+	URL       string `json:"url,omitempty"`
 }
 
 func (o ONESInfo) HasContext() bool {
-	return o.TicketNo != "" || o.Title != "" || o.Project != "" || o.URL != ""
+	return o.TicketNo != "" || o.Title != "" || o.GroupName != "" || o.Project != "" || o.URL != ""
+}
+
+func (o ONESInfo) SessionDirKey() string {
+	if g := strings.TrimSpace(o.GroupName); g != "" {
+		return g
+	}
+	if t := strings.TrimSpace(o.Title); t != "" && IsOpaqueTicketNo(o.TicketNo) {
+		return t
+	}
+	if tk := strings.TrimSpace(o.TicketNo); tk != "" {
+		return tk
+	}
+	return strings.TrimSpace(o.Title)
 }
 
 func (o ONESInfo) HasDirectoryKeys() bool {
-	return strings.TrimSpace(o.Project) != "" && strings.TrimSpace(o.TicketNo) != ""
+	return strings.TrimSpace(o.Project) != "" && o.SessionDirKey() != ""
 }
 
 func (o ONESInfo) SummaryLines() []string {
@@ -54,7 +68,10 @@ func (o ONESInfo) SummaryLines() []string {
 	if o.TicketNo != "" {
 		lines = append(lines, "编号："+o.TicketNo)
 	}
-	if o.Title != "" {
+	if o.GroupName != "" {
+		lines = append(lines, "群名称："+o.GroupName)
+	}
+	if o.Title != "" && o.Title != o.GroupName {
 		lines = append(lines, "标题："+o.Title)
 	}
 	if o.Project != "" {
@@ -221,6 +238,55 @@ func (c *OpsIncidentContext) EncodeFields() {
 		c.LastCommandsJSON = string(b)
 	}
 	c.CustomSSHPassSet = strings.TrimSpace(c.SSHPasswordEnc) != ""
+}
+
+// SessionDisplayName returns the human-friendly session title (group name -> ticket title -> ticket no).
+func (c *OpsIncidentContext) SessionDisplayName() string {
+	if c == nil {
+		return ""
+	}
+	if g := strings.TrimSpace(c.ONES.GroupName); g != "" {
+		return g
+	}
+	if t := strings.TrimSpace(c.ONES.Title); t != "" {
+		return t
+	}
+	return strings.TrimSpace(c.TicketNo)
+}
+
+// SessionDirKey returns the directory segment under <project>/ for this group/ticket session.
+func (c *OpsIncidentContext) SessionDirKey() string {
+	if c == nil {
+		return ""
+	}
+	if g := strings.TrimSpace(c.ONES.GroupName); g != "" {
+		return g
+	}
+	if t := strings.TrimSpace(c.ONES.Title); t != "" && IsOpaqueTicketNo(c.TicketNo) {
+		return t
+	}
+	if tk := strings.TrimSpace(c.TicketNo); tk != "" {
+		return tk
+	}
+	return strings.TrimSpace(c.ONES.Title)
+}
+
+// WorkspaceDirKeys returns (projectDirKey, sessionDirKey) used for local persistence under <root>/<project>/<session>/.
+func (c *OpsIncidentContext) WorkspaceDirKeys() (string, string) {
+	if c == nil {
+		return "", ""
+	}
+	project := strings.TrimSpace(c.ProjectName)
+	if project == "" {
+		project = strings.TrimSpace(c.ONES.Project)
+	}
+	return project, c.SessionDirKey()
+}
+
+// HasDirectoryKeys reports whether both project and session directory keys are available.
+func (c *OpsIncidentContext) HasDirectoryKeys() bool {
+	p, s := c.WorkspaceDirKeys()
+	return p != "" && s != ""
 }
 
 // MessageRecord is appended to <root>/<project>/<ticket>/messages.jsonl.

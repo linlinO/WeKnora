@@ -19,14 +19,15 @@ type PreflightProbe struct {
 }
 
 type PreflightOptions struct {
-	Endpoint       string
-	Username       string
-	Password       string
-	DefaultPort    int
-	DeployMode     string
-	Modules        []string
-	AllowedTargets string
-	OnAudit        func(AuditEntry)
+	Endpoint         string
+	Username         string
+	Password         string
+	CredentialSource string
+	DefaultPort      int
+	DeployMode       string
+	Modules          []string
+	AllowedTargets   string
+	OnAudit          func(AuditEntry)
 }
 
 func BuildPreflightPlan(deployMode string, modules []string) []PreflightProbe {
@@ -127,18 +128,19 @@ func RunPreflightTriage(ctx context.Context, opts PreflightOptions) (string, int
 				return
 			}
 			cli := NewClient(ClientOptions{
-				Endpoint:       opts.Endpoint,
-				Username:       opts.Username,
-				Password:       opts.Password,
-				DefaultPort:    opts.DefaultPort,
-				DeployMode:     opts.DeployMode,
-				AllowedTargets: opts.AllowedTargets,
-				ConnectTimeout: 8 * time.Second,
-				CommandTimeout: 10 * time.Second,
-				MaxOutputChars: pr.MaxChars,
-				AuditStatus:    "PREFLIGHT",
-				CompressLogs:   true,
-				OnAudit:        opts.OnAudit,
+				Endpoint:         opts.Endpoint,
+				Username:         opts.Username,
+				Password:         opts.Password,
+				CredentialSource: opts.CredentialSource,
+				DefaultPort:      opts.DefaultPort,
+				DeployMode:       opts.DeployMode,
+				AllowedTargets:   opts.AllowedTargets,
+				ConnectTimeout:   8 * time.Second,
+				CommandTimeout:   10 * time.Second,
+				MaxOutputChars:   pr.MaxChars,
+				AuditStatus:      "PREFLIGHT",
+				CompressLogs:     true,
+				OnAudit:          opts.OnAudit,
 			})
 			res, err := cli.Execute(tCtx, pr.Command, pr.Node, nil, false)
 			if err != nil {

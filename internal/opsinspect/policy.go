@@ -187,7 +187,7 @@ func BuildRuntimeContextBlock(tc *TurnContext) string {
 		return ""
 	}
 	inc := tc.Context
-	includeNPC := tc.OpsMode == OpsModeRemoteDebug || (tc.Policy != nil && tc.Policy.EnableReadonlySSH) || strings.TrimSpace(inc.Endpoint) != ""
+	includeNPC := tc.OpsMode == OpsModeRemoteDebug || (tc.Policy != nil && tc.Policy.EnableReadonlySSH)
 	var b strings.Builder
 	writeContextBullets(&b, inc, includeNPC)
 	if len(inc.LastCommands) > 0 && (tc.OpsMode == OpsModeRemoteDebug || (tc.Policy != nil && tc.Policy.EnableReadonlySSH)) {

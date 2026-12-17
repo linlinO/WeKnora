@@ -40,6 +40,7 @@ type PrepareRequest struct {
 	OpsPolicy       *types.OpsPolicy
 	Content         string
 	QuoteContent    string
+	HistoryMessages []string // Optional recent user messages (oldest first) for backfilling missing SSH/NPC context
 }
 
 // PrepareResult tells the IM caller whether the message was fully handled (intercepted/command/prompt)
@@ -424,12 +425,13 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 			if err != nil {
 				return nil, err
 			}
-			if inc == nil || !inc.ONES.HasDirectoryKeys() {
+			if inc == nil || !inc.HasDirectoryKeys() {
 				return &PrepareResult{Handled: true, Reply: "当前群尚未绑定 ONES 工单或暂无排查报告。"}, nil
 			}
-			report, err := s.fs.ReadLatestReport(inc.ProjectName, inc.TicketNo)
+			pKey, sKey := inc.WorkspaceDirKeys()
+			report, err := s.fs.ReadLatestReport(pKey, sKey)
 			if err != nil || strings.TrimSpace(report) == "" {
-				return &PrepareResult{Handled: true, Reply: fmt.Sprintf("工单 `%s / %s` 暂无已落盘的完整排查报告。", inc.ProjectName, inc.TicketNo)}, nil
+				return &PrepareResult{Handled: true, Reply: fmt.Sprintf("工单 `%s / %s` 暂无已落盘的完整排查报告。", inc.ProjectName, inc.SessionDisplayName())}, nil
 			}
 			return &PrepareResult{Handled: true, Reply: report}, nil
 
@@ -438,20 +440,21 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 			if err != nil {
 				return nil, err
 			}
-			if inc == nil || !inc.ONES.HasDirectoryKeys() {
+			if inc == nil || !inc.HasDirectoryKeys() {
 				return &PrepareResult{Handled: true, Reply: "当前群尚未绑定 ONES 工单，无法读写复盘记录。请先提供 ONES 项目与单号。"}, nil
 			}
+			pKey, sKey := inc.WorkspaceDirKeys()
 			if cmd.Arg == "" {
-				rev, err := s.fs.ReadReview(inc.ProjectName, inc.TicketNo)
+				rev, err := s.fs.ReadReview(pKey, sKey)
 				if err != nil || strings.TrimSpace(rev) == "" {
-					return &PrepareResult{Handled: true, Reply: fmt.Sprintf("工单 `%s / %s` 暂无复盘记录。\n发送 `@机器人 /review <复盘结论>` 即可追加记录。", inc.ProjectName, inc.TicketNo)}, nil
+					return &PrepareResult{Handled: true, Reply: fmt.Sprintf("工单 `%s / %s` 暂无复盘记录。\n发送 `@机器人 /review <复盘结论>` 即可追加记录。", inc.ProjectName, inc.SessionDisplayName())}, nil
 				}
 				return &PrepareResult{Handled: true, Reply: rev}, nil
 			}
-			if _, err := s.fs.AppendReview(inc.ProjectName, inc.TicketNo, nonEmpty(req.SenderName, req.UserID), cmd.Arg); err != nil {
+			if _, err := s.fs.AppendReview(pKey, sKey, nonEmpty(req.SenderName, req.UserID), cmd.Arg); err != nil {
 				return nil, err
 			}
-			_ = s.fs.AppendMessage(inc.ProjectName, inc.TicketNo, MessageRecord{
+			_ = s.fs.AppendMessage(pKey, sKey, MessageRecord{
 				Role:    "user",
 				BotRole: mode,
 				Sender:  nonEmpty(req.SenderName, req.UserID),
@@ -460,7 +463,7 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 			})
 			return &PrepareResult{
 				Handled: true,
-				Reply:   fmt.Sprintf("已追加复盘记录到工单目录 `%s/review.md`。", nonEmpty(inc.WorkspaceRelPath, inc.ProjectName+"/"+inc.TicketNo)),
+				Reply:   fmt.Sprintf("已追加复盘记录到工单目录 `%s/review.md`。", nonEmpty(inc.WorkspaceRelPath, inc.ProjectName+"/"+sKey)),
 			}, nil
 
 		case "reset":
@@ -529,46 +532,11 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 			Status:     "active",
 		}
 	}
-	MergeONES(&inc.ONES, parsed.ONES)
-	if inc.ONES.Project != "" {
-		inc.ProjectName = inc.ONES.Project
-	}
-	if inc.ONES.TicketNo != "" {
-		inc.TicketNo = inc.ONES.TicketNo
-	}
-	if parsed.Endpoint != "" {
-		inc.Endpoint = parsed.Endpoint
-	}
-	if parsed.AccessViaNPC {
-		inc.AccessViaNPC = true
-	}
-	if parsed.SSHUser != "" {
-		inc.SSHUser = parsed.SSHUser
-	}
-	if parsed.SSHPassword != "" {
-		inc.SSHPasswordEnc = encryptSecret(parsed.SSHPassword)
-	}
-	if parsed.DeployMode != "" && (inc.DeployMode == "" || inc.DeployMode == "single" || parsed.DeployMode != "single") {
-		inc.DeployMode = parsed.DeployMode
-	}
-	if len(parsed.Modules) > 0 {
-		inc.Modules = mergeUniqueStrings(inc.Modules, parsed.Modules)
-	}
-	if parsed.DeviceOrPoint != "" {
-		inc.DeviceOrPoint = parsed.DeviceOrPoint
-	}
-	if parsed.Problem != "" {
-		inc.Problem = parsed.Problem
-	}
-	if parsed.Requirement != "" {
-		inc.Requirement = parsed.Requirement
-	}
-	if len(parsed.ExtraNotes) > 0 {
-		inc.ExtraNotes = mergeUniqueStrings(inc.ExtraNotes, parsed.ExtraNotes)
-	}
+	backfillIncidentFromHistory(inc, req.HistoryMessages)
+	mergeParsedIntoIncident(inc, parsed)
 
-	// Create local <project>/<ticket>/ workspace as soon as both ONES directory keys are known.
-	if policy.PersistWorkspace && inc.ONES.HasDirectoryKeys() {
+	// Create local <project>/<session>/ workspace as soon as both directory keys are known.
+	if policy.PersistWorkspace && inc.HasDirectoryKeys() {
 		if _, relPath, dirErr := s.fs.EnsureTicketDir(inc); dirErr == nil {
 			inc.WorkspaceRelPath = relPath
 		}
@@ -584,8 +552,9 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 	// 6. Check required fields according to this agent's ResolvedPolicy.
 	if missing := policy.MissingFields(inc); len(missing) > 0 {
 		redacted := RedactInlineCredentials(effectiveContent)
-		if policy.PersistWorkspace && inc.ONES.HasDirectoryKeys() && strings.TrimSpace(redacted) != "" {
-			_ = s.fs.AppendMessage(inc.ProjectName, inc.TicketNo, MessageRecord{
+		if policy.PersistWorkspace && inc.HasDirectoryKeys() && strings.TrimSpace(redacted) != "" {
+			pKey, sKey := inc.WorkspaceDirKeys()
+			_ = s.fs.AppendMessage(pKey, sKey, MessageRecord{
 				Role:    "user",
 				BotRole: mode,
 				Sender:  nonEmpty(req.SenderName, req.UserID),
@@ -601,7 +570,7 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 	}
 
 	// 7. All required fields present -> persist message & build TurnContext.
-	if policy.PersistWorkspace && inc.ONES.HasDirectoryKeys() {
+	if policy.PersistWorkspace && inc.HasDirectoryKeys() {
 		if _, relPath, err := s.fs.EnsureTicketDir(inc); err == nil && relPath != "" && inc.WorkspaceRelPath != relPath {
 			inc.WorkspaceRelPath = relPath
 			_ = s.upsertContext(ctx, inc)
@@ -617,8 +586,9 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 		}
 	}
 
-	if policy.PersistWorkspace && inc.ONES.HasDirectoryKeys() {
-		_ = s.fs.AppendMessage(inc.ProjectName, inc.TicketNo, MessageRecord{
+	if policy.PersistWorkspace && inc.HasDirectoryKeys() {
+		pKey, sKey := inc.WorkspaceDirKeys()
+		_ = s.fs.AppendMessage(pKey, sKey, MessageRecord{
 			Role:    "user",
 			BotRole: mode,
 			Sender:  nonEmpty(req.SenderName, req.UserID),
@@ -626,7 +596,7 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 			Content: redacted,
 		})
 		if strings.TrimSpace(req.SessionID) != "" {
-			_ = s.fs.LinkSessionToTicket(inc.ProjectName, inc.TicketNo, TicketSessionLink{
+			_ = s.fs.LinkSessionToTicket(pKey, sKey, TicketSessionLink{
 				SessionID: req.SessionID,
 				UserID:    req.UserID,
 				AgentID:   req.AgentID,
@@ -662,7 +632,7 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 // RecordAssistantTurn persists the bot's reply to local messages.jsonl and, for remote_debug,
 // saves the round report + audit trail and updates round_count / last_commands.
 func (s *Service) RecordAssistantTurn(ctx context.Context, tc *TurnContext, assistantReply string) error {
-	if s == nil || tc == nil || tc.Context == nil || !tc.Context.ONES.HasDirectoryKeys() {
+	if s == nil || tc == nil || tc.Context == nil || !tc.Context.HasDirectoryKeys() {
 		return nil
 	}
 	if tc.Policy != nil && !tc.Policy.PersistWorkspace {
@@ -678,7 +648,8 @@ func (s *Service) RecordAssistantTurn(ctx context.Context, tc *TurnContext, assi
 	if isRemote {
 		kind = "report"
 	}
-	_ = s.fs.AppendMessage(tc.Context.ProjectName, tc.Context.TicketNo, MessageRecord{
+	pKey, sKey := tc.Context.WorkspaceDirKeys()
+	_ = s.fs.AppendMessage(pKey, sKey, MessageRecord{
 		Role:    "assistant",
 		BotRole: tc.OpsMode,
 		Kind:    kind,
@@ -703,7 +674,8 @@ func (s *Service) RecordAssistantTurn(ctx context.Context, tc *TurnContext, assi
 	}
 	inc.RoundCount++
 
-	audits := s.fs.ReadAuditRecords(inc.ProjectName, inc.TicketNo, tc.TraceID)
+	incPKey, incSKey := inc.WorkspaceDirKeys()
+	audits := s.fs.ReadAuditRecords(incPKey, incSKey, tc.TraceID)
 	for _, a := range audits {
 		if a.Status != "BLOCKED" && a.Status != "PREFLIGHT" && a.Command != "" {
 			inc.LastCommands = append(inc.LastCommands, a.Command)
@@ -724,7 +696,7 @@ func (s *Service) RecordAssistantTurn(ctx context.Context, tc *TurnContext, assi
 		fullReport = b.String()
 	}
 
-	_, _ = s.fs.SaveReport(inc.ProjectName, inc.TicketNo, inc.RoundCount, tc.TraceID, fullReport)
+	_, _ = s.fs.SaveReport(incPKey, incSKey, inc.RoundCount, tc.TraceID, fullReport)
 	_, _, _ = s.fs.EnsureTicketDir(inc)
 	if sameActiveBinding {
 		return s.upsertContext(ctx, inc)
@@ -791,7 +763,10 @@ func writeContextBullets(b *strings.Builder, inc *OpsIncidentContext, includeNPC
 	if inc.TicketNo != "" {
 		fmt.Fprintf(b, "- **ONES 单号**：`%s`\n", inc.TicketNo)
 	}
-	if inc.ONES.Title != "" {
+	if inc.ONES.GroupName != "" {
+		fmt.Fprintf(b, "- **企微群会话**：%s\n", inc.ONES.GroupName)
+	}
+	if inc.ONES.Title != "" && inc.ONES.Title != inc.ONES.GroupName {
 		fmt.Fprintf(b, "- **工单标题**：%s\n", inc.ONES.Title)
 	}
 	if inc.ONES.Status != "" {
@@ -801,7 +776,14 @@ func writeContextBullets(b *strings.Builder, inc *OpsIncidentContext, includeNPC
 		fmt.Fprintf(b, "- **工单链接**：%s\n", inc.ONES.URL)
 	}
 	if includeNPC {
-		fmt.Fprintf(b, "- **NPC 入口地址**：`%s`（SSH 凭据已安全托管在工具后端，无需在对话中询问或输出密码）\n", inc.Endpoint)
+		credNote := "上下文未识别到独立 SSH 密码，当前回退使用系统默认 SSH 凭据；若鉴权失败请提示用户核对或补充「账号/密码」"
+		if strings.TrimSpace(inc.SSHPasswordEnc) != "" {
+			userLabel := nonEmpty(inc.SSHUser, "默认账号")
+			credNote = fmt.Sprintf("已加载上下文自定义 SSH 凭据（账号：`%s`，密码已加密托管，无需在对话中询问或输出密码）", userLabel)
+		} else if strings.TrimSpace(inc.SSHUser) != "" {
+			credNote = fmt.Sprintf("已加载上下文 SSH 账号 `%s`（密码回退使用系统默认凭据）", inc.SSHUser)
+		}
+		fmt.Fprintf(b, "- **NPC 入口地址**：`%s`（%s）\n", inc.Endpoint, credNote)
 		fmt.Fprintf(b, "- **部署模式**：`%s`\n", nonEmpty(inc.DeployMode, "single"))
 	}
 	if len(inc.Modules) > 0 {
@@ -818,77 +800,86 @@ func writeContextBullets(b *strings.Builder, inc *OpsIncidentContext, includeNPC
 	}
 }
 
-func (s *Service) resolveSSHParams(ctx context.Context, tc *TurnContext) (endpoint, user, pass string, defaultPort, maxCalls int, allowedCIDRs, deployMode string, modules []string, err error) {
+func (s *Service) resolveSSHParams(ctx context.Context, tc *TurnContext) (endpoint, user, pass, credSource string, defaultPort, maxCalls int, allowedCIDRs, deployMode string, modules []string, err error) {
 	if tc == nil || tc.Context == nil {
-		return "", "", "", 0, 0, "", "", nil, errors.New("当前会话未绑定群工单/NPC 上下文，无法执行远程只读排查")
+		return "", "", "", "", 0, 0, "", "", nil, errors.New("当前会话未绑定群工单/NPC 上下文，无法执行远程只读排查")
 	}
 	if tc.OpsMode != OpsModeRemoteDebug && (tc.Policy == nil || !tc.Policy.EnableReadonlySSH) {
-		return "", "", "", 0, 0, "", "", nil, errors.New("当前机器人未开启远程只读排查模式")
+		return "", "", "", "", 0, 0, "", "", nil, errors.New("当前机器人未开启远程只读排查模式")
 	}
 	inc := tc.Context
 	if strings.TrimSpace(inc.Endpoint) == "" {
-		return "", "", "", 0, 0, "", "", nil, errors.New("当前工单上下文缺少 NPC 入口地址，请先在群内提供 NPC 地址")
+		return "", "", "", "", 0, 0, "", "", nil, errors.New("当前工单上下文缺少 NPC 入口地址，请先在群内提供 NPC 地址")
 	}
 	settings, err := s.GetSettings(ctx, tc.TenantID)
 	if err != nil {
-		return "", "", "", 0, 0, "", "", nil, err
+		return "", "", "", "", 0, 0, "", "", nil, err
 	}
 	user = strings.TrimSpace(inc.SSHUser)
 	if user == "" {
 		user = settings.DefaultSSHUser
 	}
-	pass = decryptSecret(inc.SSHPasswordEnc)
-	if pass == "" {
+	if strings.TrimSpace(inc.SSHPasswordEnc) != "" {
+		pass = decryptSecret(inc.SSHPasswordEnc)
+		if pass == "" {
+			return "", "", "", "", 0, 0, "", "", nil, errors.New("上下文中的自定义 SSH 密码解密失败（可能 SYSTEM_AES_KEY 已变更），请重新在对话中发送 SSH 账号与密码")
+		}
+		credSource = "context"
+	} else {
 		pass = decryptSecret(settings.DefaultSSHPasswordEnc)
+		credSource = "default"
 	}
 	if pass == "" {
-		return "", "", "", 0, 0, "", "", nil, errors.New("未配置 SSH 密码：请管理员在「系统设置 → 运维排查设置」配置默认 SSH 密码，或在群消息中临时提供 SSH 凭据")
+		return "", "", "", "", 0, 0, "", "", nil, errors.New("未配置 SSH 密码：请管理员在「系统设置 → 运维排查设置」配置默认 SSH 密码，或在群消息中临时提供 SSH 凭据")
 	}
 	deployMode = nonEmpty(inc.DeployMode, "single")
 	maxCalls = settings.MaxSSHCallsSingle
 	if deployMode == "dual" || deployMode == "multi" || deployMode == "cluster" {
 		maxCalls = settings.MaxSSHCallsMulti
 	}
-	return inc.Endpoint, user, pass, settings.DefaultSSHPort, maxCalls, settings.AllowedCIDRs, deployMode, inc.Modules, nil
+	return inc.Endpoint, user, pass, credSource, settings.DefaultSSHPort, maxCalls, settings.AllowedCIDRs, deployMode, inc.Modules, nil
 }
 
 // ExecutePreflight runs concurrent read-only preflight checks against the bound NPC endpoint.
 func (s *Service) ExecutePreflight(ctx context.Context, tc *TurnContext) (string, int, int, error) {
-	endpoint, user, pass, port, _, allowed, deployMode, modules, err := s.resolveSSHParams(ctx, tc)
+	endpoint, user, pass, credSource, port, _, allowed, deployMode, modules, err := s.resolveSSHParams(ctx, tc)
 	if err != nil {
 		return "", 0, 0, err
 	}
 	onAudit := s.makeAuditCallback(ctx, tc)
 	return sshguard.RunPreflightTriage(ctx, sshguard.PreflightOptions{
-		Endpoint:       endpoint,
-		Username:       user,
-		Password:       pass,
-		DefaultPort:    port,
-		DeployMode:     deployMode,
-		Modules:        modules,
-		AllowedTargets: allowed,
-		OnAudit:        onAudit,
+		Endpoint:         endpoint,
+		Username:         user,
+		Password:         pass,
+		CredentialSource: credSource,
+		DefaultPort:      port,
+		DeployMode:       deployMode,
+		Modules:          modules,
+		AllowedTargets:   allowed,
+		OnAudit:          onAudit,
 	})
 }
 
 // ExecuteReadOnlySSH validates and executes a single read-only command over SSH.
 func (s *Service) ExecuteReadOnlySSH(ctx context.Context, tc *TurnContext, command, node string, hops []string, rawOutput bool) (sshguard.ExecuteResult, error) {
-	endpoint, user, pass, port, maxCalls, allowed, deployMode, _, err := s.resolveSSHParams(ctx, tc)
+	endpoint, user, pass, credSource, port, maxCalls, allowed, deployMode, _, err := s.resolveSSHParams(ctx, tc)
 	if err != nil {
 		return sshguard.ExecuteResult{}, err
 	}
 	cli := sshguard.NewClient(sshguard.ClientOptions{
-		Endpoint:       endpoint,
-		Username:       user,
-		Password:       pass,
-		DefaultPort:    port,
-		DeployMode:     deployMode,
-		AllowedTargets: allowed,
-		MaxCalls:       maxCalls,
-		CompressLogs:   true,
+		Endpoint:         endpoint,
+		Username:         user,
+		Password:         pass,
+		CredentialSource: credSource,
+		DefaultPort:      port,
+		DeployMode:       deployMode,
+		AllowedTargets:   allowed,
+		MaxCalls:         maxCalls,
+		CompressLogs:     true,
 		CountUsedCalls: func() int {
-			if tc.Context != nil && tc.Context.ONES.HasDirectoryKeys() {
-				return s.fs.ReadAuditCount(tc.Context.ProjectName, tc.Context.TicketNo, tc.TraceID)
+			if tc.Context != nil && tc.Context.HasDirectoryKeys() {
+				pKey, sKey := tc.Context.WorkspaceDirKeys()
+				return s.fs.ReadAuditCount(pKey, sKey, tc.TraceID)
 			}
 			return 0
 		},
@@ -910,8 +901,9 @@ func (s *Service) makeAuditCallback(ctx context.Context, tc *TurnContext) func(s
 			DurationMs: entry.DurationMs,
 			Summary:    entry.Summary,
 		}
-		if tc != nil && tc.Context != nil && tc.Context.ONES.HasDirectoryKeys() {
-			_ = s.fs.AppendAudit(tc.Context.ProjectName, tc.Context.TicketNo, tc.TraceID, rec)
+		if tc != nil && tc.Context != nil && tc.Context.HasDirectoryKeys() {
+			pKey, sKey := tc.Context.WorkspaceDirKeys()
+			_ = s.fs.AppendAudit(pKey, sKey, tc.TraceID, rec)
 		}
 		if tc != nil && s.db != nil {
 			outcome := types.AuditOutcomeSuccess
@@ -956,7 +948,7 @@ func (s *Service) ReportKBConflict(ctx context.Context, tc *TurnContext, input K
 	}
 
 	var tenantID uint64
-	var userID, sessionID, channelID, agentID, kbID, projectName, ticketNo, traceID string
+	var userID, sessionID, channelID, agentID, kbID, projectName, ticketNo, sessionDirKey, traceID string
 	if tc != nil {
 		tenantID = tc.TenantID
 		userID = tc.UserID
@@ -966,7 +958,7 @@ func (s *Service) ReportKBConflict(ctx context.Context, tc *TurnContext, input K
 		kbID = tc.KnowledgeBaseID
 		traceID = tc.TraceID
 		if tc.Context != nil {
-			projectName = tc.Context.ProjectName
+			projectName, sessionDirKey = tc.Context.WorkspaceDirKeys()
 			ticketNo = tc.Context.TicketNo
 		}
 	}
@@ -1027,7 +1019,7 @@ func (s *Service) ReportKBConflict(ctx context.Context, tc *TurnContext, input K
 		return "", fmt.Errorf("create answer_feedback for kb conflict: %w", err)
 	}
 
-	if projectName != "" && ticketNo != "" {
+	if projectName != "" && sessionDirKey != "" {
 		rec := KBConflictRecord{
 			Timestamp:          now.UTC().Format(time.RFC3339),
 			FeedbackID:         feedbackID,
@@ -1039,8 +1031,8 @@ func (s *Service) ReportKBConflict(ctx context.Context, tc *TurnContext, input K
 			SuggestedFix:       RedactInlineCredentials(suggestedFix),
 			CommandTrace:       RedactInlineCredentials(input.CommandTrace),
 		}
-		_ = s.fs.AppendKBConflict(projectName, ticketNo, rec)
-		_ = s.fs.AppendMessage(projectName, ticketNo, MessageRecord{
+		_ = s.fs.AppendKBConflict(projectName, sessionDirKey, rec)
+		_ = s.fs.AppendMessage(projectName, sessionDirKey, MessageRecord{
 			Role:    "system",
 			BotRole: OpsModeRemoteDebug,
 			Kind:    "conflict",
@@ -1097,6 +1089,13 @@ func formatStatusReply(inc *OpsIncidentContext, mode string) string {
 	}
 	if inc.Endpoint != "" {
 		fmt.Fprintf(&b, "- **NPC 入口**：`%s`（%s）\n", inc.Endpoint, nonEmpty(inc.DeployMode, "single"))
+		if strings.TrimSpace(inc.SSHPasswordEnc) != "" {
+			fmt.Fprintf(&b, "- **SSH 凭据**：上下文自定义（账号：`%s`，密码已加密）\n", nonEmpty(inc.SSHUser, "默认账号"))
+		} else if strings.TrimSpace(inc.SSHUser) != "" {
+			fmt.Fprintf(&b, "- **SSH 凭据**：账号 `%s`（使用系统默认密码）\n", inc.SSHUser)
+		} else {
+			b.WriteString("- **SSH 凭据**：系统默认凭据\n")
+		}
 	} else {
 		b.WriteString("- **NPC 入口**：未绑定（纯知识库问答可直接提问；远程排查请补充 `NPC：<地址:端口>`）\n")
 	}
@@ -1110,6 +1109,150 @@ func formatStatusReply(inc *OpsIncidentContext, mode string) string {
 	fmt.Fprintf(&b, "- **当前机器人模式**：`%s`\n", mode)
 	b.WriteString("\n> 发送 `@机器人 /ops reset`（或 `切换工单`）可手动解绑并切换新工单，历史工单目录将完整保留。")
 	return b.String()
+}
+
+func mergeParsedIntoIncident(inc *OpsIncidentContext, parsed ParsedInput) (changed bool, nonSecretChanged bool) {
+	if inc == nil {
+		return false, false
+	}
+	prevONES := inc.ONES
+	MergeONES(&inc.ONES, parsed.ONES)
+	if inc.ONES != prevONES {
+		changed = true
+		nonSecretChanged = true
+	}
+	if inc.ONES.Project != "" && inc.ProjectName != inc.ONES.Project {
+		inc.ProjectName = inc.ONES.Project
+		changed = true
+		nonSecretChanged = true
+	}
+	if inc.ONES.TicketNo != "" && inc.TicketNo != inc.ONES.TicketNo {
+		inc.TicketNo = inc.ONES.TicketNo
+		changed = true
+		nonSecretChanged = true
+	}
+	if parsed.Endpoint != "" {
+		nextEndpoint := inc.Endpoint
+		// Upgrade bare IP to IP:port when possible, and allow explicit new endpoint with port to replace old one.
+		if endpointIPPortRe.MatchString(parsed.Endpoint) || hostPortRe.MatchString(parsed.Endpoint) || inc.Endpoint == "" {
+			nextEndpoint = parsed.Endpoint
+		} else {
+			nextEndpoint = preferEndpointWithPort(inc.Endpoint, parsed.Endpoint)
+		}
+		if nextEndpoint != inc.Endpoint {
+			inc.Endpoint = nextEndpoint
+			changed = true
+			nonSecretChanged = true
+		}
+	}
+	if parsed.AccessViaNPC && !inc.AccessViaNPC {
+		inc.AccessViaNPC = true
+		changed = true
+		nonSecretChanged = true
+	}
+	if parsed.SSHUser != "" && inc.SSHUser != parsed.SSHUser {
+		inc.SSHUser = parsed.SSHUser
+		changed = true
+	}
+	if parsed.SSHPassword != "" {
+		inc.SSHPasswordEnc = encryptSecret(parsed.SSHPassword)
+		changed = true
+	}
+	if parsed.DeployMode != "" && (inc.DeployMode == "" || inc.DeployMode == "single" || parsed.DeployMode != "single") && inc.DeployMode != parsed.DeployMode {
+		inc.DeployMode = parsed.DeployMode
+		changed = true
+		nonSecretChanged = true
+	}
+	if len(parsed.Modules) > 0 {
+		merged := mergeUniqueStrings(inc.Modules, parsed.Modules)
+		if len(merged) != len(inc.Modules) {
+			inc.Modules = merged
+			changed = true
+			nonSecretChanged = true
+		}
+	}
+	if parsed.DeviceOrPoint != "" && inc.DeviceOrPoint != parsed.DeviceOrPoint {
+		inc.DeviceOrPoint = parsed.DeviceOrPoint
+		changed = true
+		nonSecretChanged = true
+	}
+	if parsed.Problem != "" && inc.Problem != parsed.Problem {
+		inc.Problem = parsed.Problem
+		changed = true
+		nonSecretChanged = true
+	}
+	if parsed.Requirement != "" && inc.Requirement != parsed.Requirement {
+		inc.Requirement = parsed.Requirement
+		changed = true
+		nonSecretChanged = true
+	}
+	if len(parsed.ExtraNotes) > 0 {
+		merged := mergeUniqueStrings(inc.ExtraNotes, parsed.ExtraNotes)
+		if len(merged) != len(inc.ExtraNotes) {
+			inc.ExtraNotes = merged
+			changed = true
+			nonSecretChanged = true
+		}
+	}
+	return changed, nonSecretChanged
+}
+
+// backfillIncidentFromHistory scans recent session user messages (oldest first)
+// to recover NPC endpoint and SSH credentials that were provided earlier in chat
+// when they are not yet populated in OpsIncidentContext.
+func backfillIncidentFromHistory(inc *OpsIncidentContext, history []string) (changed bool, nonSecretChanged bool) {
+	if inc == nil || len(history) == 0 {
+		return false, false
+	}
+	hasPort := endpointIPPortRe.MatchString(inc.Endpoint) || hostPortRe.MatchString(inc.Endpoint)
+	if hasPort && strings.TrimSpace(inc.SSHUser) != "" && strings.TrimSpace(inc.SSHPasswordEnc) != "" {
+		return false, false
+	}
+	var histEndpoint, histUser, histPass string
+	var histAccessViaNPC bool
+	for _, raw := range history {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		hp := ParseMessage(raw)
+		if hp.Endpoint != "" {
+			if endpointIPPortRe.MatchString(hp.Endpoint) || hostPortRe.MatchString(hp.Endpoint) || histEndpoint == "" {
+				histEndpoint = hp.Endpoint
+			} else {
+				histEndpoint = preferEndpointWithPort(histEndpoint, hp.Endpoint)
+			}
+		}
+		if hp.AccessViaNPC {
+			histAccessViaNPC = true
+		}
+		if hp.SSHUser != "" {
+			histUser = hp.SSHUser
+		}
+		if hp.SSHPassword != "" {
+			histPass = hp.SSHPassword
+		}
+	}
+	if histEndpoint != "" {
+		if inc.Endpoint == "" || (!hasPort && (endpointIPPortRe.MatchString(histEndpoint) || hostPortRe.MatchString(histEndpoint))) {
+			inc.Endpoint = histEndpoint
+			changed = true
+			nonSecretChanged = true
+		}
+	}
+	if histAccessViaNPC && !inc.AccessViaNPC {
+		inc.AccessViaNPC = true
+		changed = true
+		nonSecretChanged = true
+	}
+	if strings.TrimSpace(inc.SSHUser) == "" && histUser != "" {
+		inc.SSHUser = histUser
+		changed = true
+	}
+	if strings.TrimSpace(inc.SSHPasswordEnc) == "" && histPass != "" {
+		inc.SSHPasswordEnc = encryptSecret(histPass)
+		changed = true
+	}
+	return changed, nonSecretChanged
 }
 
 func mergeUniqueStrings(base, extra []string) []string {

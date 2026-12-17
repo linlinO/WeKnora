@@ -58,6 +58,7 @@ type IncidentFileSnapshot struct {
 	ChatID           string              `json:"chat_id"`
 	ProjectName      string              `json:"project_name"`
 	TicketNo         string              `json:"ticket_no"`
+	GroupName        string              `json:"group_name,omitempty"`
 	ONES             ONESInfo            `json:"ones"`
 	Endpoint         string              `json:"endpoint,omitempty"`
 	AccessViaNPC     bool                `json:"access_via_npc,omitempty"`
@@ -134,7 +135,8 @@ func (s *FSStore) EnsureTicketDir(ctx *OpsIncidentContext) (string, string, erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	absDir, relPath, err := s.ResolveTicketDir(ctx.ProjectName, ctx.TicketNo)
+	projKey, sessKey := ctx.WorkspaceDirKeys()
+	absDir, relPath, err := s.ResolveTicketDir(projKey, sessKey)
 	if err != nil {
 		return "", "", err
 	}
@@ -175,6 +177,7 @@ func (s *FSStore) EnsureTicketDir(ctx *OpsIncidentContext) (string, string, erro
 		ChatID:           ctx.ChatID,
 		ProjectName:      ctx.ProjectName,
 		TicketNo:         ctx.TicketNo,
+		GroupName:        ctx.ONES.GroupName,
 		ONES:             ctx.ONES,
 		Endpoint:         ctx.Endpoint,
 		AccessViaNPC:     ctx.AccessViaNPC,
