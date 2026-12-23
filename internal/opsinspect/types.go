@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"github.com/Tencent/WeKnora/internal/opsinspect/sshguard"
 )
 
 const (
@@ -94,17 +96,19 @@ func (o ONESInfo) SummaryLines() []string {
 
 // OpsTenantSettings stores tenant-level ops inspection defaults (configured via Settings UI).
 type OpsTenantSettings struct {
-	TenantID              uint64    `gorm:"column:tenant_id;primaryKey" json:"tenant_id"`
-	DefaultSSHUser        string    `gorm:"column:default_ssh_user;type:varchar(128);not null;default:'root'" json:"default_ssh_user"`
-	DefaultSSHPasswordEnc string    `gorm:"column:default_ssh_password_enc;type:text;not null;default:''" json:"-"`
-	DefaultSSHPort        int       `gorm:"column:default_ssh_port;not null;default:22" json:"default_ssh_port"`
-	AllowedCIDRs          string    `gorm:"column:allowed_cidrs;type:text;not null;default:''" json:"allowed_cidrs"`
-	MaxSSHCallsSingle     int       `gorm:"column:max_ssh_calls_single;not null;default:16" json:"max_ssh_calls_single"`
-	MaxSSHCallsMulti      int       `gorm:"column:max_ssh_calls_multi;not null;default:24" json:"max_ssh_calls_multi"`
-	NPCDocURL             string    `gorm:"column:npc_doc_url;type:text;not null;default:''" json:"npc_doc_url"`
-	UpdatedBy             string    `gorm:"column:updated_by;type:varchar(64);not null;default:''" json:"updated_by"`
-	CreatedAt             time.Time `gorm:"column:created_at" json:"created_at"`
-	UpdatedAt             time.Time `gorm:"column:updated_at" json:"updated_at"`
+	TenantID                 uint64    `gorm:"column:tenant_id;primaryKey" json:"tenant_id"`
+	DefaultSSHUser           string    `gorm:"column:default_ssh_user;type:varchar(128);not null;default:'root'" json:"default_ssh_user"`
+	DefaultSSHPasswordEnc    string    `gorm:"column:default_ssh_password_enc;type:text;not null;default:''" json:"-"`
+	DefaultSSHPort           int       `gorm:"column:default_ssh_port;not null;default:22" json:"default_ssh_port"`
+	AllowedCIDRs             string    `gorm:"column:allowed_cidrs;type:text;not null;default:''" json:"allowed_cidrs"`
+	ExtraReadonlyCommands    string    `gorm:"column:extra_readonly_commands;type:text;not null;default:''" json:"extra_readonly_commands"`
+	DisabledReadonlyCommands string    `gorm:"column:disabled_readonly_commands;type:text;not null;default:''" json:"disabled_readonly_commands"`
+	MaxSSHCallsSingle        int       `gorm:"column:max_ssh_calls_single;not null;default:16" json:"max_ssh_calls_single"`
+	MaxSSHCallsMulti         int       `gorm:"column:max_ssh_calls_multi;not null;default:24" json:"max_ssh_calls_multi"`
+	NPCDocURL                string    `gorm:"column:npc_doc_url;type:text;not null;default:''" json:"npc_doc_url"`
+	UpdatedBy                string    `gorm:"column:updated_by;type:varchar(64);not null;default:''" json:"updated_by"`
+	CreatedAt                time.Time `gorm:"column:created_at" json:"created_at"`
+	UpdatedAt                time.Time `gorm:"column:updated_at" json:"updated_at"`
 }
 
 func (OpsTenantSettings) TableName() string { return "ops_tenant_settings" }
@@ -112,28 +116,48 @@ func (OpsTenantSettings) TableName() string { return "ops_tenant_settings" }
 // OpsSettingsSummary is the HTTP-safe representation returned to administrators.
 // Passwords are never sent back in plaintext.
 type OpsSettingsSummary struct {
-	DefaultSSHUser     string `json:"default_ssh_user"`
-	PasswordConfigured bool   `json:"password_configured"`
-	DefaultSSHPort     int    `json:"default_ssh_port"`
-	AllowedCIDRs       string `json:"allowed_cidrs"`
-	MaxSSHCallsSingle  int    `json:"max_ssh_calls_single"`
-	MaxSSHCallsMulti   int    `json:"max_ssh_calls_multi"`
-	NPCDocURL          string `json:"npc_doc_url"`
-	WorkspaceRoot      string `json:"workspace_root"`
-	UpdatedBy          string `json:"updated_by,omitempty"`
-	UpdatedAt          string `json:"updated_at,omitempty"`
+	DefaultSSHUser           string                        `json:"default_ssh_user"`
+	PasswordConfigured       bool                          `json:"password_configured"`
+	DefaultSSHPort           int                           `json:"default_ssh_port"`
+	AllowedCIDRs             string                        `json:"allowed_cidrs"`
+	ExtraReadonlyCommands    string                        `json:"extra_readonly_commands"`
+	DisabledReadonlyCommands string                        `json:"disabled_readonly_commands"`
+	BuiltinWhitelist         sshguard.BuiltinWhitelistInfo `json:"builtin_whitelist"`
+	MaxSSHCallsSingle        int                           `json:"max_ssh_calls_single"`
+	MaxSSHCallsMulti         int                           `json:"max_ssh_calls_multi"`
+	NPCDocURL                string                        `json:"npc_doc_url"`
+	WorkspaceRoot            string                        `json:"workspace_root"`
+	UpdatedBy                string                        `json:"updated_by,omitempty"`
+	UpdatedAt                string                        `json:"updated_at,omitempty"`
 }
 
 // OpsSettingsUpdateRequest is the payload accepted by PUT /api/v1/admin/ops-inspect/settings.
 type OpsSettingsUpdateRequest struct {
-	DefaultSSHUser     string `json:"default_ssh_user"`
-	DefaultSSHPassword string `json:"default_ssh_password,omitempty"`
-	ClearSSHPassword   bool   `json:"clear_ssh_password,omitempty"`
-	DefaultSSHPort     int    `json:"default_ssh_port"`
-	AllowedCIDRs       string `json:"allowed_cidrs"`
-	MaxSSHCallsSingle  int    `json:"max_ssh_calls_single"`
-	MaxSSHCallsMulti   int    `json:"max_ssh_calls_multi"`
-	NPCDocURL          string `json:"npc_doc_url"`
+	DefaultSSHUser           string `json:"default_ssh_user"`
+	DefaultSSHPassword       string `json:"default_ssh_password,omitempty"`
+	ClearSSHPassword         bool   `json:"clear_ssh_password,omitempty"`
+	DefaultSSHPort           int    `json:"default_ssh_port"`
+	AllowedCIDRs             string `json:"allowed_cidrs"`
+	ExtraReadonlyCommands    string `json:"extra_readonly_commands"`
+	DisabledReadonlyCommands string `json:"disabled_readonly_commands"`
+	MaxSSHCallsSingle        int    `json:"max_ssh_calls_single"`
+	MaxSSHCallsMulti         int    `json:"max_ssh_calls_multi"`
+	NPCDocURL                string `json:"npc_doc_url"`
+}
+
+// OpsCommandTestRequest is accepted by POST /api/v1/admin/ops-inspect/test-command.
+type OpsCommandTestRequest struct {
+	Command                  string  `json:"command"`
+	ExtraReadonlyCommands    *string `json:"extra_readonly_commands,omitempty"`
+	DisabledReadonlyCommands *string `json:"disabled_readonly_commands,omitempty"`
+}
+
+// OpsCommandTestResult reports whether a command passes the effective read-only policy.
+type OpsCommandTestResult struct {
+	Allowed           bool   `json:"allowed"`
+	NormalizedCommand string `json:"normalized_command,omitempty"`
+	Reason            string `json:"reason,omitempty"`
+	PolicyError       string `json:"policy_error,omitempty"`
 }
 
 // OpsIncidentContext persists the shared ONES + NPC troubleshooting context for one WeCom group.

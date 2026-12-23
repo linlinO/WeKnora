@@ -27,6 +27,7 @@ type PreflightOptions struct {
 	DeployMode       string
 	Modules          []string
 	AllowedTargets   string
+	CommandPolicy    CommandPolicy
 	OnAudit          func(AuditEntry)
 }
 
@@ -135,6 +136,7 @@ func RunPreflightTriage(ctx context.Context, opts PreflightOptions) (string, int
 				DefaultPort:      opts.DefaultPort,
 				DeployMode:       opts.DeployMode,
 				AllowedTargets:   opts.AllowedTargets,
+				CommandPolicy:    opts.CommandPolicy,
 				ConnectTimeout:   8 * time.Second,
 				CommandTimeout:   10 * time.Second,
 				MaxOutputChars:   pr.MaxChars,

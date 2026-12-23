@@ -79,49 +79,67 @@
             </div>
           </div>
 
-          <!-- 运维群排查模式（企业微信群 ONES/NPC 协同） -->
+          <!-- 机器人角色与约束策略（知识库问答与 NPC 远程调试独立配置） -->
           <div v-if="!isBuiltinAgent" class="setting-row">
             <div class="setting-info">
-              <label>运维群排查模式</label>
+              <label>机器人角色与约束策略</label>
               <p class="desc">
                 {{
                   opsMode === 'remote_debug'
-                    ? '远程只读 Debug 预设：要求企微群提供 ONES 项目/单号 + NPC 地址，自动共享群上下文与本地目录，具备知识库检索、只读 SSH 排查与知识库冲突上报能力。'
+                    ? 'NPC 远程只读排查：独立运维机器人，默认要求企微群提供 ONES 项目/单号 + NPC 地址，启用只读 SSH 工具、本地工单目录持久化与知识库冲突上报。'
                     : opsMode === 'qa_only'
-                      ? '纯知识库问答预设：要求企微群提供 ONES 项目/单号，与同群远程机器人共享上下文与本地目录，放宽严格拒答，不暴露 SSH 工具。'
+                      ? '知识库问答（独立轻约束）：独立问答机器人，默认不要求 ONES 工单或 NPC 地址、允许私聊与群聊直接提问、不挂载 SSH 工具，仅保留轻量化问答策略。'
                       : opsMode === 'custom'
-                        ? '自定义策略：自由组合下方的门禁与能力积木（绝对只读安全底线由后端代码层强制锁定）。'
-                        : '关闭：普通智能体模式，不启用企微群 ONES/NPC 门禁与本地工单目录持久化。'
+                        ? '自定义策略：从零自由勾选入口门禁、前置字段要求与工具能力，所有约束明文可见可调。'
+                        : '关闭：普通智能体模式，不启用任何额外企微门禁、前置字段要求或运维目录持久化。'
                 }}
               </p>
             </div>
             <div class="setting-control">
               <t-radio-group v-model="opsMode">
                 <t-radio-button value="">关闭</t-radio-button>
-                <t-radio-button value="qa_only">纯知识库问答</t-radio-button>
-                <t-radio-button value="remote_debug">远程只读 Debug</t-radio-button>
+                <t-radio-button value="qa_only">知识库问答</t-radio-button>
+                <t-radio-button value="remote_debug">NPC 远程调试</t-radio-button>
                 <t-radio-button value="custom">自定义策略</t-radio-button>
               </t-radio-group>
             </div>
           </div>
 
-          <!-- 运维门禁与能力配置卡片（方案 A：绝对只读底线锁定 + 其余门禁与提示词全部可编辑） -->
+          <!-- 约束与能力明文配置卡片 -->
           <div v-if="!isBuiltinAgent && opsMode !== ''" class="ops-policy-card">
-            <div class="ops-redline-banner">
+            <!-- 当前生效约束明文一览 -->
+            <div class="ops-constraint-summary">
+              <div class="ops-constraint-summary__header">
+                <span class="ops-constraint-summary__title">📋 当前生效约束一览（实时同步，所见即所得）</span>
+                <t-button size="small" variant="text" @click="resetOpsPolicyToPreset">
+                  恢复当前模式默认约束
+                </t-button>
+              </div>
+              <div class="ops-constraint-pills">
+                <span v-for="(item, idx) in effectiveOpsConstraintPills" :key="idx" class="ops-constraint-pill"
+                  :class="`is-${item.tone}`">
+                  {{ item.text }}
+                </span>
+              </div>
+            </div>
+
+            <!-- 仅当远程调试或启用只读 SSH 时展示 SSH 安全红线，知识库问答保持干净独立 -->
+            <div v-if="opsMode === 'remote_debug' || !!activeOpsPolicy.enable_readonly_ssh" class="ops-redline-banner">
               <div class="ops-redline-banner__title">
-                🔒 绝对安全底线（Go 代码层强制只读生效，无法在页面或提示词中关闭）
+                🔒 远程 SSH 绝对安全底线（Go 代码层强制只读生效，白名单可在「系统设置 → 运维排查设置」动态调整）
               </div>
               <ul class="ops-redline-banner__list">
                 <li v-for="(line, idx) in opsImmutableRedlines" :key="idx">{{ line }}</li>
               </ul>
             </div>
 
+            <!-- 1. 入口与问答基础约束（两类机器人均可按需勾选） -->
             <div class="ops-policy-section">
-              <div class="ops-policy-section__title">入口与会话门禁</div>
+              <div class="ops-policy-section__title">1. 入口与问答基础约束</div>
               <div class="ops-policy-grid">
                 <t-checkbox :checked="!!activeOpsPolicy.block_im_dm"
                   @change="(v: boolean) => setOpsPolicyField('block_im_dm', v)">
-                  拦截企微私聊（仅允许项目/工单群聊）
+                  拦截企微私聊（勾选后仅允许群聊提问）
                 </t-checkbox>
                 <t-checkbox :checked="!!activeOpsPolicy.group_shared_session"
                   @change="(v: boolean) => setOpsPolicyField('group_shared_session', v)">
@@ -131,50 +149,6 @@
                   @change="(v: boolean) => setOpsPolicyField('block_direct_kb_write', v)">
                   禁止群内直接写知识库（拦截 /correct /archive 与自动入库）
                 </t-checkbox>
-              </div>
-            </div>
-
-            <div class="ops-policy-section">
-              <div class="ops-policy-section__title">上下文必填门禁与工单目录</div>
-              <div class="ops-policy-grid">
-                <t-checkbox :checked="!!activeOpsPolicy.require_ones_project"
-                  @change="(v: boolean) => setOpsPolicyField('require_ones_project', v)">
-                  要求提供 ONES 所属项目
-                </t-checkbox>
-                <t-checkbox :checked="!!activeOpsPolicy.require_ones_ticket"
-                  @change="(v: boolean) => setOpsPolicyField('require_ones_ticket', v)">
-                  要求提供 ONES 单号/链接
-                </t-checkbox>
-                <t-checkbox :checked="!!activeOpsPolicy.require_npc_endpoint"
-                  @change="(v: boolean) => setOpsPolicyField('require_npc_endpoint', v)">
-                  要求提供 NPC 远程入口地址
-                </t-checkbox>
-                <t-checkbox :checked="!!activeOpsPolicy.persist_workspace"
-                  @change="(v: boolean) => setOpsPolicyField('persist_workspace', v)">
-                  本地持久化 &lt;项目&gt;/&lt;单号&gt; 目录（含 Web 运维项目浏览）
-                </t-checkbox>
-              </div>
-              <div class="ops-policy-inline-row">
-                <span class="ops-policy-inline-label">群内出现新 ONES 工单时：</span>
-                <t-radio-group size="small" :value="activeOpsPolicy.ticket_switch_mode || 'manual_reset'"
-                  @change="(v: any) => setOpsPolicyField('ticket_switch_mode', v)">
-                  <t-radio-button value="manual_reset">要求手动 @机器人 /ops reset 切换</t-radio-button>
-                  <t-radio-button value="auto">自动切换新工单</t-radio-button>
-                </t-radio-group>
-              </div>
-            </div>
-
-            <div class="ops-policy-section">
-              <div class="ops-policy-section__title">工具能力与问答策略</div>
-              <div class="ops-policy-grid">
-                <t-checkbox :checked="!!activeOpsPolicy.enable_readonly_ssh"
-                  @change="(v: boolean) => setOpsPolicyField('enable_readonly_ssh', v)">
-                  启用只读 SSH 工具（ops_preflight_triage / ops_readonly_ssh）
-                </t-checkbox>
-                <t-checkbox :checked="!!activeOpsPolicy.enable_kb_conflict_report"
-                  @change="(v: boolean) => setOpsPolicyField('enable_kb_conflict_report', v)">
-                  启用知识库冲突上报（写入「回答反馈 / 知识演进」审核）
-                </t-checkbox>
                 <t-checkbox :checked="!!activeOpsPolicy.relax_qa_guard"
                   @change="(v: boolean) => setOpsPolicyField('relax_qa_guard', v)">
                   放宽纯知识库严格拒答（自然结合文档回答）
@@ -182,40 +156,106 @@
               </div>
             </div>
 
-            <div class="ops-policy-actions">
-              <t-button size="small" variant="outline" theme="primary" :loading="loadingOpsTemplates"
-                @click="fillDefaultOpsPrompt(true)">
-                一键填充默认运维提示词并前往编辑
-              </t-button>
-              <span class="ops-policy-hint">
-                提示词可在左侧「提示词设置」随时编辑，支持 <code>{{ '\{\{ops_context\}\}' }}</code> 占位符动态注入群工单与 NPC 上下文。
-              </span>
+            <!-- 2. ONES / NPC 前置信息与远程工具约束（仅在 NPC 远程调试或自定义策略下显示，与知识库问答彻底解耦） -->
+            <template v-if="showRemoteOpsSections">
+              <div class="ops-policy-section">
+                <div class="ops-policy-section__title">2. 前置信息必填约束与本地工单目录</div>
+                <div class="ops-policy-grid">
+                  <t-checkbox :checked="!!activeOpsPolicy.require_ones_project"
+                    @change="(v: boolean) => setOpsPolicyField('require_ones_project', v)">
+                    要求提供 ONES 所属项目
+                  </t-checkbox>
+                  <t-checkbox :checked="!!activeOpsPolicy.require_ones_ticket"
+                    @change="(v: boolean) => setOpsPolicyField('require_ones_ticket', v)">
+                    要求提供 ONES 单号/链接
+                  </t-checkbox>
+                  <t-checkbox :checked="!!activeOpsPolicy.require_npc_endpoint"
+                    @change="(v: boolean) => setOpsPolicyField('require_npc_endpoint', v)">
+                    要求提供 NPC 远程入口地址
+                  </t-checkbox>
+                  <t-checkbox :checked="!!activeOpsPolicy.persist_workspace"
+                    @change="(v: boolean) => setOpsPolicyField('persist_workspace', v)">
+                    本地持久化 &lt;项目&gt;/&lt;群会话&gt; 目录（含 Web 运维项目浏览）
+                  </t-checkbox>
+                </div>
+                <div v-if="activeOpsPolicy.require_ones_ticket || activeOpsPolicy.persist_workspace"
+                  class="ops-policy-inline-row">
+                  <span class="ops-policy-inline-label">群内出现新 ONES 工单时：</span>
+                  <t-radio-group size="small" :value="activeOpsPolicy.ticket_switch_mode || 'auto'"
+                    @change="(v: any) => setOpsPolicyField('ticket_switch_mode', v)">
+                    <t-radio-button value="manual_reset">要求手动 @机器人 /ops reset 切换</t-radio-button>
+                    <t-radio-button value="auto">自动切换新工单</t-radio-button>
+                  </t-radio-group>
+                </div>
+              </div>
+
+              <div class="ops-policy-section">
+                <div class="ops-policy-section__title">3. 远程排查工具能力</div>
+                <div class="ops-policy-grid">
+                  <t-checkbox :checked="!!activeOpsPolicy.enable_readonly_ssh"
+                    @change="(v: boolean) => setOpsPolicyField('enable_readonly_ssh', v)">
+                    启用只读 SSH 工具（ops_preflight_triage / ops_readonly_ssh）
+                  </t-checkbox>
+                  <t-checkbox :checked="!!activeOpsPolicy.enable_kb_conflict_report"
+                    @change="(v: boolean) => setOpsPolicyField('enable_kb_conflict_report', v)">
+                    启用知识库冲突上报（写入「回答反馈 / 知识演进」审核）
+                  </t-checkbox>
+                </div>
+              </div>
+            </template>
+            <div v-else class="ops-decoupled-note">
+              <span>当前为独立知识库问答模式，不绑定 ONES / NPC 门禁，也不挂载远程 SSH 工具。如需自定义前置字段要求，可切换上方模式为</span>
+              <t-button size="small" variant="text" theme="primary" @click="opsMode = 'custom'">自定义策略</t-button>
             </div>
 
-            <div class="ops-policy-custom-messages">
-              <t-button size="small" variant="text" @click="showOpsCustomMessages = !showOpsCustomMessages">
-                {{ showOpsCustomMessages ? '收起自定义门禁引导文案 ▲' : '展开自定义门禁引导文案（可选，留空使用系统默认） ▼' }}
-              </t-button>
-              <div v-if="showOpsCustomMessages" class="ops-policy-custom-messages__body">
-                <div class="ops-msg-field">
-                  <label>私聊拦截提示文案</label>
+            <!-- 3. 约束拦截/引导文案明文配置（凡已启用的约束项直接明文展示，所配即所得） -->
+            <div v-if="hasAnyGateMessageConfig || showOpsCustomMessages" class="ops-policy-custom-messages">
+              <div class="ops-policy-section__title">
+                {{ showRemoteOpsSections ? '4. 门禁拦截与引导文案（明文配置，留空使用下方灰色默认文案）' : '2. 门禁拦截文案（明文配置，留空使用下方灰色默认文案）' }}
+              </div>
+              <div class="ops-policy-custom-messages__body">
+                <div v-if="activeOpsPolicy.block_im_dm || activeOpsPolicy.dm_blocked_message" class="ops-msg-field">
+                  <label>私聊拦截提示文案（勾选「拦截企微私聊」时生效）</label>
                   <t-textarea :value="activeOpsPolicy.dm_blocked_message || ''"
                     @change="(v: any) => setOpsPolicyField('dm_blocked_message', String(v || ''))"
-                    placeholder="留空则使用系统默认私聊拦截说明" :autosize="{ minRows: 2, maxRows: 4 }" />
+                    :placeholder="activeOpsPolicy.enable_readonly_ssh || activeOpsPolicy.require_npc_endpoint
+                      ? '默认：⚠️ NPC 远程排查机器人仅支持在企业微信项目群/工单群中使用，已拦截私聊请求。请前往项目群 @机器人并提供 ONES 与 NPC 信息。'
+                      : '默认：⚠️ 当前知识库问答机器人仅支持在企业微信群聊中使用，已拦截私聊请求。请前往企业微信群 @机器人提问。'"
+                    :autosize="{ minRows: 2, maxRows: 4 }" />
                 </div>
-                <div class="ops-msg-field">
-                  <label>缺失上下文引导文案（支持 <code>{{ '\{\{missing\}\}' }}</code>、<code>{{ '\{\{npc_doc_url\}\}' }}</code>）</label>
+                <div v-if="hasRequiredContextFields || activeOpsPolicy.missing_context_hint" class="ops-msg-field">
+                  <label>缺失必填信息引导文案（支持 <code>{{ '\{\{missing\}\}' }}</code>、<code>{{ '\{\{npc_doc_url\}\}' }}</code>）</label>
                   <t-textarea :value="activeOpsPolicy.missing_context_hint || ''"
                     @change="(v: any) => setOpsPolicyField('missing_context_hint', String(v || ''))"
-                    placeholder="留空则使用系统默认缺失字段引导卡片" :autosize="{ minRows: 2, maxRows: 5 }" />
+                    placeholder="默认：当前群会话还缺少 {{missing}}，请补充缺失信息（可直接粘贴 ONES 建群通知或引用历史消息并 @机器人）。"
+                    :autosize="{ minRows: 2, maxRows: 5 }" />
                 </div>
-                <div class="ops-msg-field">
+                <div v-if="(activeOpsPolicy.require_ones_ticket || activeOpsPolicy.persist_workspace) && (activeOpsPolicy.ticket_switch_mode === 'manual_reset' || activeOpsPolicy.ticket_switch_message)"
+                  class="ops-msg-field">
                   <label>工单切换拦截提示文案（支持 <code>{{ '\{\{current_ticket\}\}' }}</code>、<code>{{ '\{\{new_ticket\}\}' }}</code>）</label>
                   <t-textarea :value="activeOpsPolicy.ticket_switch_message || ''"
                     @change="(v: any) => setOpsPolicyField('ticket_switch_message', String(v || ''))"
-                    placeholder="留空则使用系统默认工单切换提示" :autosize="{ minRows: 2, maxRows: 4 }" />
+                    placeholder="默认：当前群已绑定工单 {{current_ticket}}，检测到新工单 {{new_ticket}}，请发送 @机器人 /ops reset 后再切换。"
+                    :autosize="{ minRows: 2, maxRows: 4 }" />
                 </div>
               </div>
+            </div>
+
+            <!-- 4. 行为规范与系统提示词快捷入口 -->
+            <div class="ops-policy-actions">
+              <t-button size="small" variant="outline" theme="primary" :loading="loadingOpsTemplates"
+                @click="fillDefaultOpsPrompt(true)">
+                {{ opsMode === 'qa_only' ? '一键填充「知识库问答」默认提示词并前往编辑' : '一键填充默认提示词并前往编辑' }}
+              </t-button>
+              <t-button size="small" variant="text" @click="currentSection = 'prompts'; activePromptAnchor = 'system'">
+                直接编辑系统提示词与回答约束 →
+              </t-button>
+              <span v-if="showRemoteOpsSections" class="ops-policy-hint">
+                提示词可在左侧「提示词设置」明文编辑，支持 <code>{{ '\{\{ops_context\}\}' }}</code> 占位符动态注入群工单与 NPC 上下文。
+              </span>
+              <span v-else class="ops-policy-hint">
+                知识库问答机器人的回答约束与风格可直接在左侧「提示词设置」明文编写，与远程调试机器人互不干扰。
+              </span>
             </div>
           </div>
 
@@ -3250,23 +3290,132 @@ const opsImmutableRedlines = computed(() =>
 );
 
 const buildPresetOpsPolicy = (mode: 'qa_only' | 'remote_debug' | 'custom'): OpsPolicy => {
-  const base: OpsPolicy = {
-    block_im_dm: true,
+  if (mode === 'remote_debug') {
+    return {
+      block_im_dm: true,
+      group_shared_session: true,
+      block_direct_kb_write: true,
+      require_ones_project: true,
+      require_ones_ticket: true,
+      require_npc_endpoint: true,
+      ticket_switch_mode: 'manual_reset',
+      persist_workspace: true,
+      enable_readonly_ssh: true,
+      enable_kb_conflict_report: true,
+      relax_qa_guard: false,
+      dm_blocked_message: '',
+      missing_context_hint: '',
+      ticket_switch_message: '',
+    };
+  }
+  if (mode === 'qa_only') {
+    return {
+      block_im_dm: false,
+      group_shared_session: true,
+      block_direct_kb_write: false,
+      require_ones_project: false,
+      require_ones_ticket: false,
+      require_npc_endpoint: false,
+      ticket_switch_mode: 'auto',
+      persist_workspace: false,
+      enable_readonly_ssh: false,
+      enable_kb_conflict_report: false,
+      relax_qa_guard: true,
+      dm_blocked_message: '',
+      missing_context_hint: '',
+      ticket_switch_message: '',
+    };
+  }
+  return {
+    block_im_dm: false,
     group_shared_session: true,
-    block_direct_kb_write: true,
-    require_ones_project: true,
-    require_ones_ticket: true,
-    require_npc_endpoint: mode === 'remote_debug',
-    ticket_switch_mode: 'manual_reset',
-    persist_workspace: true,
-    enable_readonly_ssh: mode === 'remote_debug',
-    enable_kb_conflict_report: mode === 'remote_debug',
-    relax_qa_guard: mode === 'qa_only',
+    block_direct_kb_write: false,
+    require_ones_project: false,
+    require_ones_ticket: false,
+    require_npc_endpoint: false,
+    ticket_switch_mode: 'auto',
+    persist_workspace: false,
+    enable_readonly_ssh: false,
+    enable_kb_conflict_report: false,
+    relax_qa_guard: false,
     dm_blocked_message: '',
     missing_context_hint: '',
     ticket_switch_message: '',
   };
-  return base;
+};
+
+const showRemoteOpsSections = computed(() => {
+  if (opsMode.value === 'remote_debug' || opsMode.value === 'custom') return true;
+  const p = activeOpsPolicy.value;
+  return Boolean(
+    p.require_ones_project ||
+    p.require_ones_ticket ||
+    p.require_npc_endpoint ||
+    p.persist_workspace ||
+    p.enable_readonly_ssh ||
+    p.enable_kb_conflict_report,
+  );
+});
+
+const hasRequiredContextFields = computed(() => {
+  const p = activeOpsPolicy.value;
+  return Boolean(p.require_ones_project || p.require_ones_ticket || p.require_npc_endpoint);
+});
+
+const hasAnyGateMessageConfig = computed(() => {
+  const p = activeOpsPolicy.value;
+  return Boolean(
+    p.block_im_dm ||
+    hasRequiredContextFields.value ||
+    ((p.require_ones_ticket || p.persist_workspace) && p.ticket_switch_mode === 'manual_reset') ||
+    p.dm_blocked_message ||
+    p.missing_context_hint ||
+    p.ticket_switch_message,
+  );
+});
+
+const effectiveOpsConstraintPills = computed(() => {
+  const p = activeOpsPolicy.value;
+  const pills: Array<{ text: string; tone: 'neutral' | 'primary' | 'warn' }> = [];
+  pills.push(
+    p.block_im_dm
+      ? { text: '🔒 拦截私聊（仅群聊）', tone: 'warn' }
+      : { text: '✅ 允许私聊与群聊', tone: 'neutral' },
+  );
+  const reqFields: string[] = [];
+  if (p.require_ones_project) reqFields.push('ONES 项目');
+  if (p.require_ones_ticket) reqFields.push('ONES 单号');
+  if (p.require_npc_endpoint) reqFields.push('NPC 地址');
+  pills.push(
+    reqFields.length > 0
+      ? { text: `📌 必填前置：${reqFields.join(' + ')}`, tone: 'warn' }
+      : { text: '✅ 无需 ONES / NPC，直接问答', tone: 'primary' },
+  );
+  if (p.enable_readonly_ssh) {
+    pills.push({ text: '🛠️ 启用只读 SSH 排查工具', tone: 'warn' });
+  } else {
+    pills.push({ text: '📚 仅知识库问答（无 SSH）', tone: 'primary' });
+  }
+  if (p.persist_workspace) {
+    pills.push({ text: '📁 写入 <项目>/<群会话> 运维目录', tone: 'neutral' });
+  }
+  if (p.group_shared_session) {
+    pills.push({ text: '👥 群内共享上下文', tone: 'neutral' });
+  }
+  if (p.relax_qa_guard) {
+    pills.push({ text: '💬 放宽严格拒答', tone: 'primary' });
+  }
+  if (p.block_direct_kb_write) {
+    pills.push({ text: '🚫 禁止群内直接写知识库', tone: 'warn' });
+  }
+  return pills;
+});
+
+const resetOpsPolicyToPreset = () => {
+  const mode = opsMode.value;
+  if (!mode) return;
+  formData.value.config.ops_policy = buildPresetOpsPolicy(mode);
+  MessagePlugin.success('已恢复当前模式的默认约束配置（记得点击保存生效）');
 };
 
 const ensureOpsPromptTemplatesLoaded = async () => {
@@ -7207,6 +7356,70 @@ const handleSave = async () => {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.ops-constraint-summary {
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--td-bg-color-container);
+  border: 1px solid var(--td-border-level-1-color);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ops-constraint-summary__header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.ops-constraint-summary__title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--td-text-color-primary);
+}
+
+.ops-constraint-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ops-constraint-pill {
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  border: 1px solid var(--td-border-level-1-color);
+  background: var(--td-bg-color-secondarycontainer);
+  color: var(--td-text-color-secondary);
+
+  &.is-primary {
+    border-color: var(--td-brand-color-light-active);
+    background: var(--td-brand-color-light);
+    color: var(--td-brand-color);
+  }
+
+  &.is-warn {
+    border-color: var(--td-warning-color-3, #ffd591);
+    background: var(--td-warning-color-1, #fff4e5);
+    color: var(--td-warning-color-7, #ad4e00);
+  }
+}
+
+.ops-decoupled-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--td-bg-color-container);
+  border: 1px dashed var(--td-border-level-1-color);
+  font-size: 12px;
+  color: var(--td-text-color-secondary);
 }
 
 .ops-redline-banner {

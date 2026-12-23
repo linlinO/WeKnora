@@ -85,6 +85,25 @@ func (h *OpsInspectHandler) UpdateSettings(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": summary})
 }
 
+// TestCommand evaluates a candidate SSH command against draft or saved tenant read-only whitelist rules.
+func (h *OpsInspectHandler) TestCommand(c *gin.Context) {
+	tenantID, _, ok := h.tenantAndActor(c)
+	if !ok {
+		return
+	}
+	var req opsinspect.OpsCommandTestRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.Error(apperrors.NewBadRequestError("invalid request payload").WithDetails(err.Error()))
+		return
+	}
+	result, err := h.svc.TestReadOnlyCommand(c.Request.Context(), tenantID, req)
+	if err != nil {
+		c.Error(apperrors.NewBadRequestError(err.Error()))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
+}
+
 // ListContexts returns recent WeCom group ONES/NPC contexts bound in this tenant.
 func (h *OpsInspectHandler) ListContexts(c *gin.Context) {
 	tenantID, _, ok := h.tenantAndActor(c)

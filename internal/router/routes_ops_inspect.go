@@ -17,6 +17,7 @@ func RegisterOpsInspectRoutes(r *gin.RouterGroup, h *handler.OpsInspectHandler, 
 	{
 		adminGroup.GET("/settings", h.GetSettings)
 		adminGroup.PUT("/settings", h.UpdateSettings)
+		adminGroup.POST("/test-command", h.TestCommand)
 		adminGroup.GET("/contexts", h.ListContexts)
 		adminGroup.POST("/contexts/:chat_id/reset", h.ResetContext)
 	}

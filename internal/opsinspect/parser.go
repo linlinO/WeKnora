@@ -1252,13 +1252,12 @@ func BuildMissingPromptForPolicy(policy ResolvedPolicy, ctx *OpsIncidentContext,
 
 	if !policy.RequireNPCEndpoint && !policy.EnableReadonlySSH {
 		return fmt.Sprintf(
-			"当前群会话还缺少 **%s**，暂时无法归属项目目录并启动持久化问答。%s\n"+
+			"当前群会话还缺少 **%s**，暂时无法归属项目目录并启动问答。%s\n"+
 				"请直接粘贴群里的 **ONES 建群通知**（或右键引用 ONES 通知并 `@机器人`），也可以按如下格式补充：\n\n"+
 				"```text\n"+
 				"项目：<项目名称>\n"+
 				"编号：<ONES单号 或 粘贴ONES工单链接>\n"+
-				"```\n"+
-				"> 提示：补齐后本群所有成员及同群的远程排查机器人将自动共享该 ONES 上下文，无需重复发送。",
+				"```",
 			strings.Join(missing, "、"),
 			recognizedBlock,
 		)

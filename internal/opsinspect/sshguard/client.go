@@ -50,6 +50,7 @@ type ClientOptions struct {
 	DefaultPort      int
 	DeployMode       string
 	AllowedTargets   string
+	CommandPolicy    CommandPolicy
 	ConnectTimeout   time.Duration
 	CommandTimeout   time.Duration
 	MaxOutputChars   int
@@ -180,7 +181,7 @@ func (c *Client) Execute(ctx context.Context, command, node string, hops []strin
 		c.recordAudit(node, "direct", command, "BLOCKED", -1, time.Since(start).Milliseconds(), err.Error())
 		return ExecuteResult{}, err
 	}
-	validated, err := ValidateReadOnlyCommand(command)
+	validated, err := ValidateReadOnlyCommandWithPolicy(command, c.opts.CommandPolicy)
 	if err != nil {
 		c.recordAudit(node, "direct", command, "BLOCKED", -1, time.Since(start).Milliseconds(), err.Error())
 		return ExecuteResult{}, err

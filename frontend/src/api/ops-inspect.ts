@@ -1,10 +1,32 @@
 import { get, post, put } from '@/utils/request'
 
+export interface OpsBuiltinCommandCategory {
+  key: string
+  label: string
+  commands: string[]
+}
+
+export interface OpsCommandRulePreset {
+  rule: string
+  label: string
+}
+
+export interface OpsBuiltinWhitelistInfo {
+  categories: OpsBuiltinCommandCategory[]
+  subcommand_rules: Record<string, string[]>
+  forbidden_commands: string[]
+  immutable_syntax: string[]
+  presets: OpsCommandRulePreset[]
+}
+
 export interface OpsInspectSettingsSummary {
   default_ssh_user: string
   password_configured: boolean
   default_ssh_port: number
   allowed_cidrs: string
+  extra_readonly_commands: string
+  disabled_readonly_commands: string
+  builtin_whitelist?: OpsBuiltinWhitelistInfo
   max_ssh_calls_single: number
   max_ssh_calls_multi: number
   npc_doc_url: string
@@ -19,9 +41,24 @@ export interface OpsInspectSettingsUpdate {
   clear_ssh_password?: boolean
   default_ssh_port: number
   allowed_cidrs: string
+  extra_readonly_commands: string
+  disabled_readonly_commands: string
   max_ssh_calls_single: number
   max_ssh_calls_multi: number
   npc_doc_url: string
+}
+
+export interface OpsCommandTestRequest {
+  command: string
+  extra_readonly_commands?: string
+  disabled_readonly_commands?: string
+}
+
+export interface OpsCommandTestResult {
+  allowed: boolean
+  normalized_command?: string
+  reason?: string
+  policy_error?: string
 }
 
 export interface OpsIncidentContext {
@@ -189,6 +226,10 @@ export function getOpsInspectSettings() {
 
 export function updateOpsInspectSettings(payload: OpsInspectSettingsUpdate) {
   return put<{ success: boolean; data: OpsInspectSettingsSummary }>('/api/v1/admin/ops-inspect/settings', payload)
+}
+
+export function testOpsReadOnlyCommand(payload: OpsCommandTestRequest) {
+  return post<{ success: boolean; data: OpsCommandTestResult }>('/api/v1/admin/ops-inspect/test-command', payload)
 }
 
 export function listOpsIncidentContexts(limit = 50) {

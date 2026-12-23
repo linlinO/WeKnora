@@ -59,19 +59,28 @@ func TestServiceDMInterceptSharedContextManualSwitchAndConflict(t *testing.T) {
 		t.Fatalf("expected encrypted password in DB, got %q", rawSettings.DefaultSSHPasswordEnc)
 	}
 
-	// 2. WeCom DM is intercepted
+	// 2. WeCom DM is intercepted for remote_debug (while independent qa_only allows DM directly)
 	dmRes, err := svc.PrepareIMTurn(ctx, PrepareRequest{
 		TenantID: 1,
 		ChatID:   "dm-user-1",
 		ChatType: "direct",
-		OpsMode:  OpsModeQAOnly,
+		OpsMode:  OpsModeRemoteDebug,
 		Content:  "告警怎么排查？",
 	})
 	if err != nil || !dmRes.Handled || !strings.Contains(dmRes.Reply, "私聊") {
-		t.Fatalf("expected DM intercept, got %+v err=%v", dmRes, err)
+		t.Fatalf("expected DM intercept for remote_debug, got %+v err=%v", dmRes, err)
 	}
 
-	// 3. QA bot in group receives ONES info (via URL ticket fallback) -> creates shared context + dir
+	// 3. Custom ONES-tracking QA bot in group receives ONES info (via URL ticket fallback) -> creates shared context + dir
+	boolTrue := true
+	boolFalse := false
+	onesTrackingQAPolicy := &types.OpsPolicy{
+		RequireONESProject: &boolTrue,
+		RequireONESTicket:  &boolTrue,
+		RequireNPCEndpoint: &boolFalse,
+		PersistWorkspace:   &boolTrue,
+		TicketSwitchMode:   TicketSwitchManualReset,
+	}
 	qaRes, err := svc.PrepareIMTurn(ctx, PrepareRequest{
 		TenantID:   1,
 		ChatID:     "group-alpha",
@@ -79,7 +88,8 @@ func TestServiceDMInterceptSharedContextManualSwitchAndConflict(t *testing.T) {
 		SessionID:  "sess-qa-1",
 		UserID:     "u-alice",
 		SenderName: "Alice",
-		OpsMode:    OpsModeQAOnly,
+		OpsMode:    OpsModeCustom,
+		OpsPolicy:  onesTrackingQAPolicy,
 		Content:    "项目：华南项目\n工单链接：https://ones.example.com/project/#/team/t1/task/T-9001\n这个模块报错怎么看？",
 	})
 	if err != nil {
@@ -148,11 +158,12 @@ func TestServiceDMInterceptSharedContextManualSwitchAndConflict(t *testing.T) {
 
 	// 7. New ticket in same group without manual reset is BLOCKED
 	blocked, err := svc.PrepareIMTurn(ctx, PrepareRequest{
-		TenantID: 1,
-		ChatID:   "group-alpha",
-		ChatType: "group",
-		OpsMode:  OpsModeQAOnly,
-		Content:  "项目：华南项目\n编号：T-9002\n新问题",
+		TenantID:  1,
+		ChatID:    "group-alpha",
+		ChatType:  "group",
+		OpsMode:   OpsModeCustom,
+		OpsPolicy: onesTrackingQAPolicy,
+		Content:   "项目：华南项目\n编号：T-9002\n新问题",
 	})
 	if err != nil || !blocked.Handled || !strings.Contains(blocked.Reply, "/ops reset") {
 		t.Fatalf("expected manual switch block, got %+v err=%v", blocked, err)
@@ -160,16 +171,49 @@ func TestServiceDMInterceptSharedContextManualSwitchAndConflict(t *testing.T) {
 
 	// 8. Manual /ops reset switches cleanly while preserving old directory
 	switched, err := svc.PrepareIMTurn(ctx, PrepareRequest{
-		TenantID: 1,
-		ChatID:   "group-alpha",
-		ChatType: "group",
-		OpsMode:  OpsModeQAOnly,
-		Content:  "/ops reset 项目：华南项目\n编号：T-9002\n新问题排查",
+		TenantID:  1,
+		ChatID:    "group-alpha",
+		ChatType:  "group",
+		OpsMode:   OpsModeCustom,
+		OpsPolicy: onesTrackingQAPolicy,
+		Content:   "/ops reset 项目：华南项目\n编号：T-9002\n新问题排查",
 	})
 	if err != nil || switched.Handled || switched.TurnCtx == nil || switched.TurnCtx.Context.TicketNo != "T-9002" {
 		t.Fatalf("expected reset+bind T-9002, got %+v err=%v", switched, err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "华南项目", "T-9001", "messages.jsonl")); err != nil {
 		t.Fatalf("old ticket directory must be preserved after reset: %v", err)
+	}
+
+	// 9. Dynamic read-only command whitelist save, validation, and dry-run test
+	if _, err := svc.SaveSettings(ctx, 1, "admin-1", OpsSettingsUpdateRequest{
+		DefaultSSHUser:        "opsuser",
+		DefaultSSHPort:        2222,
+		ExtraReadonlyCommands: "rm",
+	}); err == nil {
+		t.Fatalf("expected SaveSettings to reject hard-forbidden command 'rm'")
+	}
+	savedWL, err := svc.SaveSettings(ctx, 1, "admin-1", OpsSettingsUpdateRequest{
+		DefaultSSHUser:           "opsuser",
+		DefaultSSHPort:           2222,
+		AllowedCIDRs:             "192.168.20.0/24",
+		ExtraReadonlyCommands:    "monit:summary,status\nping",
+		DisabledReadonlyCommands: "curl",
+		MaxSSHCallsSingle:        12,
+		MaxSSHCallsMulti:         20,
+	})
+	if err != nil {
+		t.Fatalf("SaveSettings with dynamic whitelist failed: %v", err)
+	}
+	if !strings.Contains(savedWL.ExtraReadonlyCommands, "monit:summary,status") || savedWL.DisabledReadonlyCommands != "curl" {
+		t.Fatalf("unexpected saved whitelist summary: %+v", savedWL)
+	}
+	resOK, err := svc.TestReadOnlyCommand(ctx, 1, OpsCommandTestRequest{Command: "monit summary"})
+	if err != nil || !resOK.Allowed {
+		t.Fatalf("expected saved policy to allow 'monit summary', got %+v err=%v", resOK, err)
+	}
+	resBlocked, err := svc.TestReadOnlyCommand(ctx, 1, OpsCommandTestRequest{Command: "curl -s http://127.0.0.1/health"})
+	if err != nil || resBlocked.Allowed {
+		t.Fatalf("expected disabled builtin 'curl' to be blocked, got %+v err=%v", resBlocked, err)
 	}
 }

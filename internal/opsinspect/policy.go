@@ -16,16 +16,13 @@ const (
 	OpsContextPlaceholder = "{{ops_context}}"
 )
 
-// DefaultPromptQAOnly is the editable system prompt template pre-filled for qa_only bots.
-const DefaultPromptQAOnly = `你是面向现场交付与运维团队的知识库问答助手。
+// DefaultPromptQAOnly is the editable system prompt template pre-filled for independent qa_only bots.
+const DefaultPromptQAOnly = `你是面向团队的知识库问答助手。
 
 ## 回答准则
-1. 优先结合检索到的知识库文档，围绕当前 ONES 工单上下文用自然、清晰、有帮助的方式直接回答问题。
-2. 即使知识库只覆盖了部分细节，也请结合文档给出有价值的排查思路与参考线索，不要机械拒答；若文档确实未覆盖，再如实说明需要现场补充确认的点。
-3. 你不执行远程 SSH 操作；如果问题需要登录现场查看实时日志、进程或数据库状态，可提醒用户在当前群里直接 @NPC 远程调试机器人（两类机器人自动共享本群 ONES 上下文，无需重复发送工单）。
-
-## 当前群工单上下文
-{{ops_context}}`
+1. 优先结合检索到的知识库文档，用自然、清晰、有帮助的方式直接回答用户问题。
+2. 即使知识库只覆盖了部分细节，也请结合文档给出有价值的排查思路与参考线索，不要机械拒答；若文档确实未覆盖，请如实说明缺失信息与建议核查方向。
+3. 专注于知识库文档检索与问答，不执行远程 SSH 或目标环境变更操作。`
 
 // DefaultPromptRemoteDebug is the editable system prompt template pre-filled for remote_debug bots.
 const DefaultPromptRemoteDebug = `你是现场运维只读问题定位专家，同时具备 **WeKnora 知识库检索工具** 与 **受控只读 SSH 排查工具**。
@@ -70,38 +67,54 @@ type ResolvedPolicy struct {
 }
 
 // ResolvePolicy merges preset defaults for opsMode with any per-agent OpsPolicy overrides.
+// qa_only and remote_debug are strictly independent presets:
+//   - qa_only starts with minimal constraints (allows DM & direct Q&A, no ONES/NPC/SSH/workspace requirements).
+//   - remote_debug enables full ONES + NPC gates, workspace persistence, read-only SSH, and KB conflict reporting.
+//   - custom starts from a clean slate so every gate is opt-in.
 func ResolvePolicy(opsMode string, override *types.OpsPolicy) ResolvedPolicy {
 	mode := NormalizeOpsMode(opsMode)
 	if mode == OpsModeNone {
 		return ResolvedPolicy{Enabled: false}
 	}
 
-	// Base defaults shared by all ops presets
 	p := ResolvedPolicy{
 		Enabled:            true,
 		Preset:             mode,
-		BlockIMDM:          true,
 		GroupSharedSession: true,
-		BlockDirectKBWrite: true,
-		RequireONESProject: true,
-		RequireONESTicket:  true,
-		TicketSwitchMode:   TicketSwitchManualReset,
-		PersistWorkspace:   true,
+		TicketSwitchMode:   TicketSwitchAuto,
 	}
 
 	switch mode {
 	case OpsModeQAOnly:
+		p.BlockIMDM = false
+		p.BlockDirectKBWrite = false
+		p.RequireONESProject = false
+		p.RequireONESTicket = false
 		p.RequireNPCEndpoint = false
+		p.TicketSwitchMode = TicketSwitchAuto
+		p.PersistWorkspace = false
 		p.EnableReadonlySSH = false
 		p.EnableKBConflictReport = false
 		p.RelaxQAGuard = true
 	case OpsModeRemoteDebug:
+		p.BlockIMDM = true
+		p.BlockDirectKBWrite = true
+		p.RequireONESProject = true
+		p.RequireONESTicket = true
 		p.RequireNPCEndpoint = true
+		p.TicketSwitchMode = TicketSwitchManualReset
+		p.PersistWorkspace = true
 		p.EnableReadonlySSH = true
 		p.EnableKBConflictReport = true
 		p.RelaxQAGuard = false
 	case OpsModeCustom:
+		p.BlockIMDM = false
+		p.BlockDirectKBWrite = false
+		p.RequireONESProject = false
+		p.RequireONESTicket = false
 		p.RequireNPCEndpoint = false
+		p.TicketSwitchMode = TicketSwitchAuto
+		p.PersistWorkspace = false
 		p.EnableReadonlySSH = false
 		p.EnableKBConflictReport = false
 		p.RelaxQAGuard = false
@@ -149,6 +162,18 @@ func ResolvePolicy(opsMode string, override *types.OpsPolicy) ResolvedPolicy {
 		p.TicketSwitchMessage = strings.TrimSpace(override.TicketSwitchMessage)
 	}
 	return p
+}
+
+// NeedsOpsContext reports whether this agent participates in ONES/NPC context tracking,
+// required-field gating, local ops workspace persistence, or remote SSH inspection.
+// An independent qa_only bot with minimal constraints returns false and does not couple to ops_incident_contexts.
+func (p ResolvedPolicy) NeedsOpsContext() bool {
+	return p.RequireONESProject ||
+		p.RequireONESTicket ||
+		p.RequireNPCEndpoint ||
+		p.PersistWorkspace ||
+		p.EnableReadonlySSH ||
+		p.EnableKBConflictReport
 }
 
 // EffectiveBotRole returns a concise label ("remote_debug" | "qa_only" | "custom") for logging/storage.
@@ -265,7 +290,7 @@ func GetPromptTemplates() PromptTemplatesPayload {
 			OpsModeCustom:      ResolvePolicy(OpsModeCustom, nil),
 		},
 		ImmutableRedlines: []string{
-			"只读 SSH 命令白名单（Go 代码层 sshguard 强校验，禁止写文件、重启/停服务、kill、改配置、命令链 && / ; / 重定向）",
+			"只读 SSH 语法红线与高危命令黑名单（Go 代码层 sshguard 强校验，禁止写文件/重启/kill/命令链 && / ; / 重定向；只读扩展命令可在「系统设置 → 运维排查设置」动态调整）",
 			"目标 CIDR / IP 白名单校验与单轮 SSH 步数上限（由管理员在「系统设置 → 运维排查设置」统一管控）",
 			"SSH 凭据 AES-GCM 静态加密存储，消息入库与发往大模型前自动脱敏",
 		},

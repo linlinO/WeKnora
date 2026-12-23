@@ -174,16 +174,55 @@ func (s *Service) GetSettingsSummary(ctx context.Context, tenantID uint64) (*Ops
 		updatedAt = cfg.UpdatedAt.UTC().Format(time.RFC3339)
 	}
 	return &OpsSettingsSummary{
-		DefaultSSHUser:     cfg.DefaultSSHUser,
-		PasswordConfigured: strings.TrimSpace(cfg.DefaultSSHPasswordEnc) != "",
-		DefaultSSHPort:     cfg.DefaultSSHPort,
-		AllowedCIDRs:       cfg.AllowedCIDRs,
-		MaxSSHCallsSingle:  cfg.MaxSSHCallsSingle,
-		MaxSSHCallsMulti:   cfg.MaxSSHCallsMulti,
-		NPCDocURL:          cfg.NPCDocURL,
-		WorkspaceRoot:      s.WorkspaceRoot(),
-		UpdatedBy:          cfg.UpdatedBy,
-		UpdatedAt:          updatedAt,
+		DefaultSSHUser:           cfg.DefaultSSHUser,
+		PasswordConfigured:       strings.TrimSpace(cfg.DefaultSSHPasswordEnc) != "",
+		DefaultSSHPort:           cfg.DefaultSSHPort,
+		AllowedCIDRs:             cfg.AllowedCIDRs,
+		ExtraReadonlyCommands:    cfg.ExtraReadonlyCommands,
+		DisabledReadonlyCommands: cfg.DisabledReadonlyCommands,
+		BuiltinWhitelist:         sshguard.BuiltinWhitelistMetadata(),
+		MaxSSHCallsSingle:        cfg.MaxSSHCallsSingle,
+		MaxSSHCallsMulti:         cfg.MaxSSHCallsMulti,
+		NPCDocURL:                cfg.NPCDocURL,
+		WorkspaceRoot:            s.WorkspaceRoot(),
+		UpdatedBy:                cfg.UpdatedBy,
+		UpdatedAt:                updatedAt,
+	}, nil
+}
+
+// TestReadOnlyCommand evaluates a candidate SSH command against draft or saved tenant whitelist rules.
+func (s *Service) TestReadOnlyCommand(ctx context.Context, tenantID uint64, req OpsCommandTestRequest) (*OpsCommandTestResult, error) {
+	policy := sshguard.CommandPolicy{}
+	if req.ExtraReadonlyCommands != nil || req.DisabledReadonlyCommands != nil {
+		if req.ExtraReadonlyCommands != nil {
+			policy.ExtraRules = *req.ExtraReadonlyCommands
+		}
+		if req.DisabledReadonlyCommands != nil {
+			policy.DisabledCommands = *req.DisabledReadonlyCommands
+		}
+	} else if s != nil {
+		if cfg, err := s.GetSettings(ctx, tenantID); err == nil && cfg != nil {
+			policy.ExtraRules = cfg.ExtraReadonlyCommands
+			policy.DisabledCommands = cfg.DisabledReadonlyCommands
+		}
+	}
+	if _, err := sshguard.ParseCommandPolicy(policy); err != nil {
+		return &OpsCommandTestResult{
+			Allowed:     false,
+			PolicyError: err.Error(),
+			Reason:      err.Error(),
+		}, nil
+	}
+	validated, err := sshguard.ValidateReadOnlyCommandWithPolicy(req.Command, policy)
+	if err != nil {
+		return &OpsCommandTestResult{
+			Allowed: false,
+			Reason:  err.Error(),
+		}, nil
+	}
+	return &OpsCommandTestResult{
+		Allowed:           true,
+		NormalizedCommand: validated,
 	}, nil
 }
 
@@ -230,19 +269,30 @@ func (s *Service) SaveSettings(ctx context.Context, tenantID uint64, actorUserID
 		passwordChanged = true
 	}
 
+	extraCmds := strings.TrimSpace(req.ExtraReadonlyCommands)
+	disabledCmds := strings.TrimSpace(req.DisabledReadonlyCommands)
+	if _, err := sshguard.ParseCommandPolicy(sshguard.CommandPolicy{
+		ExtraRules:       extraCmds,
+		DisabledCommands: disabledCmds,
+	}); err != nil {
+		return nil, err
+	}
+
 	now := time.Now()
 	row := OpsTenantSettings{
-		TenantID:              tenantID,
-		DefaultSSHUser:        user,
-		DefaultSSHPasswordEnc: passwordEnc,
-		DefaultSSHPort:        req.DefaultSSHPort,
-		AllowedCIDRs:          strings.TrimSpace(req.AllowedCIDRs),
-		MaxSSHCallsSingle:     req.MaxSSHCallsSingle,
-		MaxSSHCallsMulti:      req.MaxSSHCallsMulti,
-		NPCDocURL:             strings.TrimSpace(req.NPCDocURL),
-		UpdatedBy:             actorUserID,
-		CreatedAt:             now,
-		UpdatedAt:             now,
+		TenantID:                 tenantID,
+		DefaultSSHUser:           user,
+		DefaultSSHPasswordEnc:    passwordEnc,
+		DefaultSSHPort:           req.DefaultSSHPort,
+		AllowedCIDRs:             strings.TrimSpace(req.AllowedCIDRs),
+		ExtraReadonlyCommands:    extraCmds,
+		DisabledReadonlyCommands: disabledCmds,
+		MaxSSHCallsSingle:        req.MaxSSHCallsSingle,
+		MaxSSHCallsMulti:         req.MaxSSHCallsMulti,
+		NPCDocURL:                strings.TrimSpace(req.NPCDocURL),
+		UpdatedBy:                actorUserID,
+		CreatedAt:                now,
+		UpdatedAt:                now,
 	}
 	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "tenant_id"}},
@@ -251,6 +301,8 @@ func (s *Service) SaveSettings(ctx context.Context, tenantID uint64, actorUserID
 			"default_ssh_password_enc",
 			"default_ssh_port",
 			"allowed_cidrs",
+			"extra_readonly_commands",
+			"disabled_readonly_commands",
 			"max_ssh_calls_single",
 			"max_ssh_calls_multi",
 			"npc_doc_url",
@@ -262,13 +314,15 @@ func (s *Service) SaveSettings(ctx context.Context, tenantID uint64, actorUserID
 	}
 
 	s.writeAuditLog(ctx, tenantID, actorUserID, AuditActionOpsSettingsUpdated, "ops_settings", fmt.Sprintf("%d", tenantID), types.AuditOutcomeSuccess, map[string]any{
-		"default_ssh_user":     row.DefaultSSHUser,
-		"default_ssh_port":     row.DefaultSSHPort,
-		"password_changed":     passwordChanged,
-		"password_configured":  row.DefaultSSHPasswordEnc != "",
-		"allowed_cidrs_set":    row.AllowedCIDRs != "",
-		"max_ssh_calls_single": row.MaxSSHCallsSingle,
-		"max_ssh_calls_multi":  row.MaxSSHCallsMulti,
+		"default_ssh_user":           row.DefaultSSHUser,
+		"default_ssh_port":           row.DefaultSSHPort,
+		"password_changed":           passwordChanged,
+		"password_configured":        row.DefaultSSHPasswordEnc != "",
+		"allowed_cidrs_set":          row.AllowedCIDRs != "",
+		"extra_readonly_commands":    row.ExtraReadonlyCommands,
+		"disabled_readonly_commands": row.DisabledReadonlyCommands,
+		"max_ssh_calls_single":       row.MaxSSHCallsSingle,
+		"max_ssh_calls_multi":        row.MaxSSHCallsMulti,
 	})
 
 	return s.GetSettingsSummary(ctx, tenantID)
@@ -387,15 +441,26 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 	}
 	mode := policy.EffectiveBotRole()
 
-	// 1. Intercept WeCom DM when enabled by policy (non-group chats cannot bind a shared project/ticket group context).
+	// 1. Intercept WeCom DM when enabled by policy.
 	isGroup := strings.EqualFold(strings.TrimSpace(req.ChatType), "group") && strings.TrimSpace(req.ChatID) != ""
 	if policy.BlockIMDM && !isGroup {
-		dmReply := nonEmpty(policy.DMBlockedMessage,
-			"⚠️ 运维知识库/远程排查机器人仅支持在**企业微信项目群/工单群**中使用，已拦截私聊请求。\n\n"+
-				"请前往对应的项目排查群 `@机器人` 并携带 ONES 工单信息（远程排查还需 NPC 入口地址），以建立群共享会话与 `<项目>/<单号>` 本地持久化目录。")
+		defaultDMReply := "⚠️ 当前知识库问答机器人仅支持在**企业微信群聊**中使用，已拦截私聊请求。\n\n请前往对应的企业微信群 `@机器人` 提问。"
+		if policy.EnableReadonlySSH || policy.RequireNPCEndpoint {
+			defaultDMReply = "⚠️ NPC 远程排查机器人仅支持在**企业微信项目群/工单群**中使用，已拦截私聊请求。\n\n请前往对应的项目排查群 `@机器人` 并携带 ONES 工单信息与 NPC 入口地址，以建立群共享会话与 `<项目>/<群会话>` 本地持久化目录。"
+		}
+		dmReply := nonEmpty(policy.DMBlockedMessage, defaultDMReply)
 		return &PrepareResult{
 			Handled: true,
 			Reply:   dmReply,
+		}, nil
+	}
+
+	// Independent lightweight QA bots (no ONES/NPC/workspace/SSH constraints enabled)
+	// bypass ops_incident_contexts completely so they stay decoupled from remote_debug bots.
+	if !policy.NeedsOpsContext() {
+		return &PrepareResult{
+			Handled:         false,
+			RedactedContent: req.Content,
 		}, nil
 	}
 
@@ -499,8 +564,8 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 		}
 	}
 
-	// 4. Handle ticket switch policy (manual_reset vs auto).
-	if inc != nil && strings.TrimSpace(inc.TicketNo) != "" &&
+	// 4. Handle ticket switch policy (manual_reset vs auto) only when this bot tracks/requires tickets.
+	if (policy.RequireONESTicket || policy.PersistWorkspace) && inc != nil && strings.TrimSpace(inc.TicketNo) != "" &&
 		strings.TrimSpace(parsed.ONES.TicketNo) != "" &&
 		!strings.EqualFold(strings.TrimSpace(inc.TicketNo), strings.TrimSpace(parsed.ONES.TicketNo)) {
 		if policy.TicketSwitchMode == TicketSwitchAuto {
@@ -840,6 +905,20 @@ func (s *Service) resolveSSHParams(ctx context.Context, tc *TurnContext) (endpoi
 	return inc.Endpoint, user, pass, credSource, settings.DefaultSSHPort, maxCalls, settings.AllowedCIDRs, deployMode, inc.Modules, nil
 }
 
+func (s *Service) loadCommandPolicy(ctx context.Context, tenantID uint64) sshguard.CommandPolicy {
+	if s == nil {
+		return sshguard.CommandPolicy{}
+	}
+	cfg, err := s.GetSettings(ctx, tenantID)
+	if err != nil || cfg == nil {
+		return sshguard.CommandPolicy{}
+	}
+	return sshguard.CommandPolicy{
+		ExtraRules:       cfg.ExtraReadonlyCommands,
+		DisabledCommands: cfg.DisabledReadonlyCommands,
+	}
+}
+
 // ExecutePreflight runs concurrent read-only preflight checks against the bound NPC endpoint.
 func (s *Service) ExecutePreflight(ctx context.Context, tc *TurnContext) (string, int, int, error) {
 	endpoint, user, pass, credSource, port, _, allowed, deployMode, modules, err := s.resolveSSHParams(ctx, tc)
@@ -856,6 +935,7 @@ func (s *Service) ExecutePreflight(ctx context.Context, tc *TurnContext) (string
 		DeployMode:       deployMode,
 		Modules:          modules,
 		AllowedTargets:   allowed,
+		CommandPolicy:    s.loadCommandPolicy(ctx, tc.TenantID),
 		OnAudit:          onAudit,
 	})
 }
@@ -874,6 +954,7 @@ func (s *Service) ExecuteReadOnlySSH(ctx context.Context, tc *TurnContext, comma
 		DefaultPort:      port,
 		DeployMode:       deployMode,
 		AllowedTargets:   allowed,
+		CommandPolicy:    s.loadCommandPolicy(ctx, tc.TenantID),
 		MaxCalls:         maxCalls,
 		CompressLogs:     true,
 		CountUsedCalls: func() int {

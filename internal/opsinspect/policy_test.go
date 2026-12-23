@@ -17,15 +17,17 @@ func TestResolvePolicyPresetsAndOverrides(t *testing.T) {
 	}
 
 	qa := ResolvePolicy(OpsModeQAOnly, nil)
-	if !qa.Enabled || !qa.BlockIMDM || !qa.GroupSharedSession || !qa.BlockDirectKBWrite ||
-		!qa.RequireONESProject || !qa.RequireONESTicket || qa.RequireNPCEndpoint ||
+	if !qa.Enabled || qa.BlockIMDM || !qa.GroupSharedSession || qa.BlockDirectKBWrite ||
+		qa.RequireONESProject || qa.RequireONESTicket || qa.RequireNPCEndpoint ||
 		qa.EnableReadonlySSH || qa.EnableKBConflictReport || !qa.RelaxQAGuard ||
-		qa.TicketSwitchMode != TicketSwitchManualReset || !qa.PersistWorkspace {
-		t.Fatalf("unexpected qa_only preset: %+v", qa)
+		qa.TicketSwitchMode != TicketSwitchAuto || qa.PersistWorkspace || qa.NeedsOpsContext() {
+		t.Fatalf("unexpected decoupled qa_only preset: %+v", qa)
 	}
 
 	rd := ResolvePolicy(OpsModeRemoteDebug, nil)
-	if !rd.Enabled || !rd.RequireNPCEndpoint || !rd.EnableReadonlySSH || !rd.EnableKBConflictReport || rd.RelaxQAGuard {
+	if !rd.Enabled || !rd.BlockIMDM || !rd.BlockDirectKBWrite || !rd.RequireONESProject || !rd.RequireONESTicket ||
+		!rd.RequireNPCEndpoint || !rd.EnableReadonlySSH || !rd.EnableKBConflictReport || rd.RelaxQAGuard ||
+		!rd.PersistWorkspace || rd.TicketSwitchMode != TicketSwitchManualReset || !rd.NeedsOpsContext() {
 		t.Fatalf("unexpected remote_debug preset: %+v", rd)
 	}
 
@@ -38,7 +40,7 @@ func TestResolvePolicyPresetsAndOverrides(t *testing.T) {
 		DMBlockedMessage:   "自定义私聊拦截提示",
 	})
 	if !custom.Enabled || custom.BlockIMDM || custom.RequireNPCEndpoint || !custom.EnableReadonlySSH ||
-		custom.TicketSwitchMode != TicketSwitchAuto || custom.PersistWorkspace ||
+		custom.TicketSwitchMode != TicketSwitchAuto || custom.PersistWorkspace || !custom.NeedsOpsContext() ||
 		custom.EffectiveBotRole() != OpsModeRemoteDebug {
 		t.Fatalf("unexpected custom policy resolution: %+v", custom)
 	}
@@ -107,8 +109,11 @@ func TestPrepareIMTurnHonorsCustomPolicyOverrides(t *testing.T) {
 		t.Fatalf("expected custom DM blocked message, got: %+v", res)
 	}
 
-	// Auto ticket switch + optional NPC in custom policy
+	// Auto ticket switch + optional NPC in custom policy with ONES tracking enabled
 	polAuto := &types.OpsPolicy{
+		RequireONESProject: boolPtr(true),
+		RequireONESTicket:  boolPtr(true),
+		PersistWorkspace:   boolPtr(true),
 		TicketSwitchMode:   TicketSwitchAuto,
 		RequireNPCEndpoint: boolPtr(false),
 	}
@@ -117,7 +122,7 @@ func TestPrepareIMTurnHonorsCustomPolicyOverrides(t *testing.T) {
 		ChatID:    "grp-auto",
 		ChatType:  "group",
 		UserID:    "u1",
-		OpsMode:   OpsModeQAOnly,
+		OpsMode:   OpsModeCustom,
 		OpsPolicy: polAuto,
 		Content:   "项目：测试项目\n编号：T-100\n问题：第一次排查",
 	})
@@ -130,7 +135,7 @@ func TestPrepareIMTurnHonorsCustomPolicyOverrides(t *testing.T) {
 		ChatID:    "grp-auto",
 		ChatType:  "group",
 		UserID:    "u1",
-		OpsMode:   OpsModeQAOnly,
+		OpsMode:   OpsModeCustom,
 		OpsPolicy: polAuto,
 		Content:   "项目：测试项目\n编号：T-200\n问题：自动切换新工单",
 	})
@@ -139,5 +144,29 @@ func TestPrepareIMTurnHonorsCustomPolicyOverrides(t *testing.T) {
 	}
 	if res2.TurnCtx == nil || res2.TurnCtx.Context == nil || res2.TurnCtx.Context.TicketNo != "T-200" {
 		t.Fatalf("expected active ticket switched to T-200, got: %+v", res2.TurnCtx)
+	}
+
+	// Independent qa_only default allows both DM and direct group Q&A without ONES/NPC requirements
+	qaDM, err := svc.PrepareIMTurn(ctx, PrepareRequest{
+		TenantID: 1,
+		ChatID:   "dm-qa-free",
+		ChatType: "direct",
+		UserID:   "u1",
+		OpsMode:  OpsModeQAOnly,
+		Content:  "门禁模块日志路径在哪？",
+	})
+	if err != nil || qaDM.Handled || qaDM.TurnCtx != nil {
+		t.Fatalf("expected independent qa_only DM to pass straight through without ops context, got %+v err=%v", qaDM, err)
+	}
+	qaGrp, err := svc.PrepareIMTurn(ctx, PrepareRequest{
+		TenantID: 1,
+		ChatID:   "grp-qa-free",
+		ChatType: "group",
+		UserID:   "u1",
+		OpsMode:  OpsModeQAOnly,
+		Content:  "门禁模块启动失败怎么查？",
+	})
+	if err != nil || qaGrp.Handled || qaGrp.TurnCtx != nil {
+		t.Fatalf("expected independent qa_only group question to pass without requiring ONES/NPC, got %+v err=%v", qaGrp, err)
 	}
 }

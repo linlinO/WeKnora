@@ -121,3 +121,70 @@ func TestFormatAuthHint(t *testing.T) {
 		t.Fatalf("unexpected default auth hint: %q", defHint)
 	}
 }
+
+func TestDynamicCommandPolicyAndHardDenylist(t *testing.T) {
+	policy := CommandPolicy{
+		ExtraRules: strings.Join([]string{
+			"# 现场常用只读工具",
+			"monit:summary,status,procmatch",
+			"gs_om:status",
+			"nginx:-t,-T,-v,-V",
+			"ping",
+		}, "\n"),
+		DisabledCommands: "curl, mysql",
+	}
+
+	// 1. Allowed via dynamic policy
+	allowed := []string{
+		"monit summary",
+		"monit status | head -n 30",
+		"gs_om -t status",
+		"nginx -t",
+		"ping -c 2 192.168.20.1",
+		"ps -ef | grep monit",
+	}
+	for _, cmd := range allowed {
+		if _, err := ValidateReadOnlyCommandWithPolicy(cmd, policy); err != nil {
+			t.Errorf("expected allowed under dynamic policy: %q, got err: %v", cmd, err)
+		}
+	}
+
+	// 2. Blocked under dynamic policy (wrong subcommand, disabled builtin, shell chaining)
+	blocked := []string{
+		"monit restart all",
+		"monit",
+		"gs_om -t stop",
+		"nginx -s reload",
+		"curl -s http://127.0.0.1:8080/health",
+		"mysql -uroot -e 'SELECT 1'",
+		"monit summary && rm -rf /tmp/x",
+	}
+	for _, cmd := range blocked {
+		if _, err := ValidateReadOnlyCommandWithPolicy(cmd, policy); err == nil {
+			t.Errorf("expected blocked under dynamic policy: %q", cmd)
+		}
+	}
+
+	// 3. ParseCommandPolicy rejects hard-forbidden binaries, mutating subcommands, and overriding guarded builtins
+	badPolicies := []CommandPolicy{
+		{ExtraRules: "rm"},
+		{ExtraRules: "bash"},
+		{ExtraRules: "python3"},
+		{ExtraRules: "sudo"},
+		{ExtraRules: "monit:summary,restart"},
+		{ExtraRules: "docker"},
+		{ExtraRules: "sed"},
+		{ExtraRules: "monit:"},
+	}
+	for _, bp := range badPolicies {
+		if _, err := ParseCommandPolicy(bp); err == nil {
+			t.Errorf("expected ParseCommandPolicy to reject %+v", bp)
+		}
+	}
+
+	// 4. Builtin metadata populated for Settings UI
+	meta := BuiltinWhitelistMetadata()
+	if len(meta.Categories) < 4 || len(meta.Presets) == 0 || len(meta.ForbiddenCommands) == 0 {
+		t.Fatalf("unexpected BuiltinWhitelistMetadata: %+v", meta)
+	}
+}

@@ -50,13 +50,13 @@ func TestOpsInspectGateBlocksDMAndDirectKBWrite(t *testing.T) {
 	s.SetOpsInspectService(opsSvc)
 
 	agent := &types.CustomAgent{
-		ID:     "agent-qa",
-		Config: types.CustomAgentConfig{OpsMode: opsinspect.OpsModeQAOnly},
+		ID:     "agent-rd",
+		Config: types.CustomAgentConfig{OpsMode: opsinspect.OpsModeRemoteDebug},
 	}
-	ch := &IMChannel{ID: "ch-1", TenantID: 1, AgentID: "agent-qa", Platform: "wecom"}
+	ch := &IMChannel{ID: "ch-1", TenantID: 1, AgentID: "agent-rd", Platform: "wecom"}
 	adapter := &captureOpsAdapter{}
 
-	// 1. Direct message is intercepted
+	// 1. Direct message is intercepted for remote_debug
 	_, handled, err := s.handleOpsInspectGate(context.Background(), &IncomingMessage{
 		Platform: PlatformWeCom, UserID: "u1", ChatID: "dm1", ChatType: ChatTypeDirect, Content: "hi",
 	}, adapter, ch, "", agent)
@@ -78,6 +78,17 @@ func TestOpsInspectGateBlocksDMAndDirectKBWrite(t *testing.T) {
 	_, handled, err = s.handleOpsInspectGate(context.Background(), &IncomingMessage{
 		Platform: PlatformWeCom, UserID: "u1", ChatID: "grp-1", ChatType: ChatTypeGroup, Content: "/help",
 	}, adapter, ch, "sess-1", agent)
+	require.NoError(t, err)
+	require.False(t, handled)
+
+	// 4. Independent qa_only agent allows both DM and direct group Q&A without ONES/NPC gate
+	qaAgent := &types.CustomAgent{
+		ID:     "agent-qa",
+		Config: types.CustomAgentConfig{OpsMode: opsinspect.OpsModeQAOnly},
+	}
+	_, handled, err = s.handleOpsInspectGate(context.Background(), &IncomingMessage{
+		Platform: PlatformWeCom, UserID: "u1", ChatID: "dm2", ChatType: ChatTypeDirect, Content: "hi",
+	}, adapter, ch, "", qaAgent)
 	require.NoError(t, err)
 	require.False(t, handled)
 }
