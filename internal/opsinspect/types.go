@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Tencent/WeKnora/internal/opsinspect/sshguard"
+	"github.com/Tencent/WeKnora/internal/types"
 )
 
 const (
@@ -363,7 +364,14 @@ type TurnContext struct {
 	Policy          *ResolvedPolicy
 	TraceID         string
 	KnowledgeBaseID string
+	ConfigSHA256    string
+	PromptSHA256    string
+	ConfigRefs      *types.EffectiveConfigRefs
 	Context         *OpsIncidentContext
+	// Phase 3 generalized ContextGate slots & render order.
+	ExtractorID string
+	Slots       map[string]any
+	RenderSlots []string
 }
 
 type turnContextKey struct{}

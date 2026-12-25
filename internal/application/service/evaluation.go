@@ -2,9 +2,11 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +16,8 @@ import (
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/Tencent/WeKnora/internal/utils"
 	"golang.org/x/sync/errgroup"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 /*
@@ -32,8 +36,9 @@ type EvaluationService struct {
 	knowledgeService     interfaces.KnowledgeService     // Service for knowledge operations
 	sessionService       interfaces.SessionService       // Service for chat sessions
 	modelService         interfaces.ModelService         // Service for model operations
+	db                   *gorm.DB                        // Persistent storage for evaluation_tasks
 
-	evaluationMemoryStorage *evaluationMemoryStorage // In-memory storage for evaluation tasks
+	evaluationMemoryStorage *evaluationMemoryStorage // In-memory cache for evaluation tasks
 }
 
 func NewEvaluationService(
@@ -43,6 +48,7 @@ func NewEvaluationService(
 	knowledgeService interfaces.KnowledgeService,
 	sessionService interfaces.SessionService,
 	modelService interfaces.ModelService,
+	db *gorm.DB,
 ) interfaces.EvaluationService {
 	evaluationMemoryStorage := newEvaluationMemoryStorage()
 	return &EvaluationService{
@@ -52,6 +58,7 @@ func NewEvaluationService(
 		knowledgeService:        knowledgeService,
 		sessionService:          sessionService,
 		modelService:            modelService,
+		db:                      db,
 		evaluationMemoryStorage: evaluationMemoryStorage,
 	}
 }
@@ -99,14 +106,142 @@ func (e *evaluationMemoryStorage) update(taskID string, fn func(params *types.Ev
 	return nil
 }
 
+func (e *evaluationMemoryStorage) marshalDetail(taskID string) (*types.EvaluationTask, string, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	detail, ok := e.store[taskID]
+	if !ok || detail == nil || detail.Task == nil {
+		return nil, "", errors.New("task not found")
+	}
+	taskCopy := *detail.Task
+	raw, err := json.Marshal(detail)
+	if err != nil {
+		return nil, "", err
+	}
+	return &taskCopy, string(raw), nil
+}
+
+func (e *EvaluationService) persistTaskByID(ctx context.Context, taskID string) {
+	if e == nil || e.db == nil || strings.TrimSpace(taskID) == "" {
+		return
+	}
+	taskCopy, detailJSON, err := e.evaluationMemoryStorage.marshalDetail(taskID)
+	if err != nil {
+		logger.Warnf(ctx, "Failed to marshal evaluation task %s for persistence: %v", taskID, err)
+		return
+	}
+	if strings.TrimSpace(detailJSON) == "" {
+		detailJSON = "{}"
+	}
+	now := time.Now().UTC()
+	startTime := taskCopy.StartTime
+	if startTime.IsZero() {
+		startTime = now
+	}
+	row := types.EvaluationTaskRecord{
+		ID:           taskCopy.ID,
+		TenantID:     taskCopy.TenantID,
+		DatasetID:    taskCopy.DatasetID,
+		Status:       int(taskCopy.Status),
+		ErrMsg:       taskCopy.ErrMsg,
+		Total:        taskCopy.Total,
+		Finished:     taskCopy.Finished,
+		ConfigSHA256: taskCopy.ConfigSHA256,
+		DetailJSON:   detailJSON,
+		StartTime:    startTime,
+		CreatedAt:    startTime,
+		UpdatedAt:    now,
+	}
+	if err := e.db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "id"}},
+		DoUpdates: clause.AssignmentColumns([]string{
+			"status",
+			"err_msg",
+			"total",
+			"finished",
+			"config_sha256",
+			"detail_json",
+			"updated_at",
+		}),
+	}).Create(&row).Error; err != nil {
+		logger.Warnf(ctx, "Failed to persist evaluation task %s: %v", taskID, err)
+	}
+}
+
+func (e *EvaluationService) loadTaskFromDB(ctx context.Context, taskID string) (*types.EvaluationDetail, error) {
+	if e == nil || e.db == nil {
+		return nil, errors.New("task not found")
+	}
+	var row types.EvaluationTaskRecord
+	if err := e.db.WithContext(ctx).Where("id = ?", taskID).First(&row).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, errors.New("task not found")
+		}
+		return nil, err
+	}
+	var detail types.EvaluationDetail
+	if raw := strings.TrimSpace(row.DetailJSON); raw != "" && raw != "{}" && raw != "null" {
+		if err := json.Unmarshal([]byte(raw), &detail); err != nil {
+			return nil, fmt.Errorf("decode evaluation detail: %w", err)
+		}
+	}
+	if detail.Task == nil {
+		detail.Task = &types.EvaluationTask{}
+	}
+	detail.Task.ID = row.ID
+	detail.Task.TenantID = row.TenantID
+	detail.Task.DatasetID = row.DatasetID
+	detail.Task.Status = types.EvaluationStatue(row.Status)
+	detail.Task.ErrMsg = row.ErrMsg
+	detail.Task.Total = row.Total
+	detail.Task.Finished = row.Finished
+	detail.Task.ConfigSHA256 = row.ConfigSHA256
+	if !row.StartTime.IsZero() {
+		detail.Task.StartTime = row.StartTime
+	}
+	return &detail, nil
+}
+
+func computeRAGEvalConfigSHA256(datasetID, chatModelID, rerankModelID string, cm *types.ChatManage) string {
+	payload := struct {
+		DatasetID     string  `json:"dataset_id"`
+		ChatModelID   string  `json:"chat_model_id"`
+		RerankModelID string  `json:"rerank_model_id"`
+		EmbeddingTopK int     `json:"embedding_top_k"`
+		RerankTopK    int     `json:"rerank_top_k"`
+		VectorTh      float64 `json:"vector_threshold"`
+		KeywordTh     float64 `json:"keyword_threshold"`
+		RerankTh      float64 `json:"rerank_threshold"`
+		Temperature   float64 `json:"temperature"`
+	}{
+		DatasetID:     datasetID,
+		ChatModelID:   chatModelID,
+		RerankModelID: rerankModelID,
+	}
+	if cm != nil {
+		payload.EmbeddingTopK = cm.EmbeddingTopK
+		payload.RerankTopK = cm.RerankTopK
+		payload.VectorTh = cm.VectorThreshold
+		payload.KeywordTh = cm.KeywordThreshold
+		payload.RerankTh = cm.RerankThreshold
+		payload.Temperature = cm.SummaryConfig.Temperature
+	}
+	raw, _ := json.Marshal(payload)
+	return types.SHA256Hex(string(raw))
+}
+
 func (e *EvaluationService) EvaluationResult(ctx context.Context, taskID string) (*types.EvaluationDetail, error) {
 	logger.Info(ctx, "Start getting evaluation result")
 	logger.Infof(ctx, "Task ID: %s", taskID)
 
 	detail, err := e.evaluationMemoryStorage.get(taskID)
 	if err != nil {
-		logger.Errorf(ctx, "Failed to get evaluation task: %v", err)
-		return nil, err
+		detail, err = e.loadTaskFromDB(ctx, taskID)
+		if err != nil {
+			logger.Errorf(ctx, "Failed to get evaluation task: %v", err)
+			return nil, err
+		}
+		e.evaluationMemoryStorage.register(detail)
 	}
 
 	tenantID := types.MustTenantIDFromContext(ctx)
@@ -274,9 +409,12 @@ func (e *EvaluationService) Evaluation(ctx context.Context,
 		},
 	}
 
-	// Store evaluation task in memory storage
+	detail.Task.ConfigSHA256 = computeRAGEvalConfigSHA256(datasetID, chatModelID, rerankModelID, detail.Params)
+
+	// Store evaluation task in memory cache and persist to DB
 	logger.Info(ctx, "Registering evaluation task")
 	e.evaluationMemoryStorage.register(detail)
+	e.persistTaskByID(ctx, taskID)
 
 	// Start evaluation in background goroutine
 	logger.Info(ctx, "Starting evaluation in background")
@@ -286,20 +424,29 @@ func (e *EvaluationService) Evaluation(ctx context.Context,
 		logger.Infof(newCtx, "Background evaluation started for task ID: %s", taskID)
 
 		// Update task status to running
-		detail.Task.Status = types.EvaluationStatueRunning
+		_ = e.evaluationMemoryStorage.update(taskID, func(params *types.EvaluationDetail) {
+			params.Task.Status = types.EvaluationStatueRunning
+		})
+		e.persistTaskByID(newCtx, taskID)
 		logger.Info(newCtx, "Evaluation task status set to running")
 
 		// Execute actual evaluation
 		if err := e.EvalDataset(newCtx, detail, knowledgeBaseID); err != nil {
-			detail.Task.Status = types.EvaluationStatueFailed
-			detail.Task.ErrMsg = err.Error()
+			_ = e.evaluationMemoryStorage.update(taskID, func(params *types.EvaluationDetail) {
+				params.Task.Status = types.EvaluationStatueFailed
+				params.Task.ErrMsg = err.Error()
+			})
+			e.persistTaskByID(newCtx, taskID)
 			logger.Errorf(newCtx, "Evaluation task failed: %v, task ID: %s", err, taskID)
 			return
 		}
 
 		// Mark task as completed successfully
 		logger.Infof(newCtx, "Evaluation task completed successfully, task ID: %s", taskID)
-		detail.Task.Status = types.EvaluationStatueSuccess
+		_ = e.evaluationMemoryStorage.update(taskID, func(params *types.EvaluationDetail) {
+			params.Task.Status = types.EvaluationStatueSuccess
+		})
+		e.persistTaskByID(newCtx, taskID)
 	}()
 
 	logger.Infof(ctx, "Evaluation task created successfully, task ID: %s", taskID)
@@ -321,10 +468,11 @@ func (e *EvaluationService) EvalDataset(ctx context.Context, detail *types.Evalu
 	logger.Infof(ctx, "Dataset retrieved successfully with %d QA pairs", len(dataset))
 
 	// Update total QA pairs count in task details
-	e.evaluationMemoryStorage.update(detail.Task.ID, func(params *types.EvaluationDetail) {
+	_ = e.evaluationMemoryStorage.update(detail.Task.ID, func(params *types.EvaluationDetail) {
 		params.Task.Total = len(dataset)
 		logger.Infof(ctx, "Updated task total to %d QA pairs", params.Task.Total)
 	})
+	e.persistTaskByID(ctx, detail.Task.ID)
 
 	// Extract and organize passages from dataset
 	passages := getPassageList(dataset)
@@ -412,11 +560,12 @@ func (e *EvaluationService) EvalDataset(ctx context.Context, detail *types.Evalu
 			finished += 1
 			metricResult := metricHook.MetricResult()
 			mu.Unlock()
-			e.evaluationMemoryStorage.update(detail.Task.ID, func(params *types.EvaluationDetail) {
+			_ = e.evaluationMemoryStorage.update(detail.Task.ID, func(params *types.EvaluationDetail) {
 				params.Metric = metricResult
 				params.Task.Finished = finished
 				logger.Infof(ctx, "Updated task progress: %d/%d completed", finished, params.Task.Total)
 			})
+			e.persistTaskByID(ctx, detail.Task.ID)
 			return nil
 		})
 	}
@@ -429,10 +578,11 @@ func (e *EvaluationService) EvalDataset(ctx context.Context, detail *types.Evalu
 	}
 
 	// Final update of evaluation metrics
-	e.evaluationMemoryStorage.update(detail.Task.ID, func(params *types.EvaluationDetail) {
+	_ = e.evaluationMemoryStorage.update(detail.Task.ID, func(params *types.EvaluationDetail) {
 		params.Metric = metricHook.MetricResult()
 		params.Task.Finished = finished
 	})
+	e.persistTaskByID(ctx, detail.Task.ID)
 
 	logger.Infof(ctx, "Dataset evaluation completed successfully, task ID: %s", detail.Task.ID)
 	return nil

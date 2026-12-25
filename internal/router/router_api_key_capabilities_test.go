@@ -350,6 +350,7 @@ func TestTenantInfrastructureRoutesDeclareSpecificCapabilities(t *testing.T) {
 	RegisterTenantRoutes(v1, &handler.TenantHandler{}, nil, nil, nil, g)
 	RegisterModelRoutes(v1, &handler.ModelHandler{}, &handler.ModelCredentialsHandler{}, g)
 	RegisterEvaluationRoutes(v1, &handler.EvaluationHandler{}, g)
+	RegisterAgentEvalRoutes(v1, &handler.AgentEvalHandler{}, g)
 	RegisterSystemRoutes(v1, &handler.SystemHandler{}, g)
 	RegisterMCPServiceRoutes(v1, &handler.MCPServiceHandler{}, &handler.MCPCredentialsHandler{}, &handler.MCPOAuthHandler{}, g)
 	RegisterWebSearchProviderRoutes(v1, &handler.WebSearchProviderHandler{}, &handler.WebSearchProviderCredentialsHandler{}, g)
@@ -376,6 +377,10 @@ func TestTenantInfrastructureRoutesDeclareSpecificCapabilities(t *testing.T) {
 		{http.MethodDelete, "/api/v1/models/:id", types.APIKeyCapabilityManageModels},
 		{http.MethodPost, "/api/v1/models/:id/copy", types.APIKeyCapabilityManageModels},
 		{http.MethodPost, "/api/v1/evaluation", types.APIKeyCapabilityRunEvaluations},
+		{http.MethodPost, "/api/v1/agent-evaluations", types.APIKeyCapabilityRunEvaluations},
+		{http.MethodGet, "/api/v1/agent-evaluations", types.APIKeyCapabilityRunEvaluations},
+		{http.MethodGet, "/api/v1/agent-evaluations/compare", types.APIKeyCapabilityRunEvaluations},
+		{http.MethodGet, "/api/v1/agent-evaluations/:id", types.APIKeyCapabilityRunEvaluations},
 		{http.MethodGet, "/api/v1/system/info", types.APIKeyCapabilityManageVectorStores},
 		{http.MethodGet, "/api/v1/mcp-services", types.APIKeyCapabilityManageMCPServices},
 		{
@@ -713,6 +718,70 @@ func TestSharedKnowledgeBaseDiscoveryAdmitsRetrieveCapability(t *testing.T) {
 		if policyHasCapability(policy, types.APIKeyCapabilityRetrieve) {
 			t.Fatalf("%s %s must not admit retrieve", tc.method, tc.path)
 		}
+	}
+}
+
+func TestAgentProfileAndCapabilityPackRoutesDeclareCapabilities(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	g := &rbacGuards{}
+	v1 := gin.New().Group("/api/v1")
+
+	RegisterAgentProfileRoutes(v1, &handler.AgentProfileHandler{}, g)
+
+	readCases := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/model-profiles"},
+		{http.MethodGet, "/api/v1/model-profiles/:id"},
+		{http.MethodGet, "/api/v1/model-profiles/:id/revisions"},
+		{http.MethodGet, "/api/v1/retrieval-profiles"},
+		{http.MethodGet, "/api/v1/retrieval-profiles/:id"},
+		{http.MethodGet, "/api/v1/retrieval-profiles/:id/revisions"},
+		{http.MethodGet, "/api/v1/capability-packs"},
+	}
+	for _, tc := range readCases {
+		t.Run("read "+tc.method+" "+tc.path, func(t *testing.T) {
+			policy := mustLookupAPIKeyPolicy(t, g, tc.method, tc.path)
+			if !policy.RequireFullAccess {
+				t.Fatal("policy should require full access without a matching capability")
+			}
+			if !policyHasCapability(policy, types.APIKeyCapabilityReadAgents) {
+				t.Fatalf("policy capabilities = %#v, want read_agents", policy.Capabilities)
+			}
+			if !policyHasCapability(policy, types.APIKeyCapabilityManageAgents) {
+				t.Fatalf("policy capabilities = %#v, want manage_agents", policy.Capabilities)
+			}
+			if !policyHasCapability(policy, types.APIKeyCapabilityChat) {
+				t.Fatalf("policy capabilities = %#v, want chat", policy.Capabilities)
+			}
+		})
+	}
+
+	writeCases := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v1/model-profiles"},
+		{http.MethodPut, "/api/v1/model-profiles/:id"},
+		{http.MethodDelete, "/api/v1/model-profiles/:id"},
+		{http.MethodPost, "/api/v1/retrieval-profiles"},
+		{http.MethodPut, "/api/v1/retrieval-profiles/:id"},
+		{http.MethodDelete, "/api/v1/retrieval-profiles/:id"},
+	}
+	for _, tc := range writeCases {
+		t.Run("write "+tc.method+" "+tc.path, func(t *testing.T) {
+			policy := mustLookupAPIKeyPolicy(t, g, tc.method, tc.path)
+			if !policy.RequireFullAccess {
+				t.Fatal("policy should require full access without a matching capability")
+			}
+			if !policyHasCapability(policy, types.APIKeyCapabilityManageAgents) {
+				t.Fatalf("policy capabilities = %#v, want manage_agents", policy.Capabilities)
+			}
+			if policyHasCapability(policy, types.APIKeyCapabilityReadAgents) {
+				t.Fatalf("profile write route must not be granted by read_agents: %#v", policy.Capabilities)
+			}
+		})
 	}
 }
 

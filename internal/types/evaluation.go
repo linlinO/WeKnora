@@ -25,8 +25,9 @@ type EvaluationTask struct {
 	Status    EvaluationStatue `json:"status"`            // Current task status
 	ErrMsg    string           `json:"err_msg,omitempty"` // Error message if failed
 
-	Total    int `json:"total,omitempty"`    // Total items to evaluate
-	Finished int `json:"finished,omitempty"` // Completed items count
+	Total        int    `json:"total,omitempty"`         // Total items to evaluate
+	Finished     int    `json:"finished,omitempty"`      // Completed items count
+	ConfigSHA256 string `json:"config_sha256,omitempty"` // Optional config hash for traceability
 }
 
 // EvaluationDetail contains detailed evaluation information

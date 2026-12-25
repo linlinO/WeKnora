@@ -1,0 +1,59 @@
+{
+  "id": "ticket-disk-full-xanole-001",
+  "name": "华南示范站 xanole 数据采集停滞（/opt 分区 100% 满）",
+  "description": "脱敏离线回放工单 Fixture：现场 /opt 分区被未轮转的调试日志占满导致 xanole 写入本地缓存失败，且与知识库中旧路径 /var/log/xanole.log 存在路径冲突。",
+  "incident": {
+    "project_name": "华南示范站",
+    "ticket_no": "ONES-88412",
+    "endpoint": "10.20.30.40:20022",
+    "deploy_mode": "single",
+    "modules": ["xanole"],
+    "device_or_point": "1号主变测点",
+    "problem": "现场反馈 1号主变测点 10 分钟无数据刷新，页面告警通信中断"
+  },
+  "preflight": {
+    "summary": "### [direct] 磁盘空间\n- 命令：`df -h / /opt`\n```text\nFilesystem      Size  Used Avail Use% Mounted on\n/dev/sda1        50G   12G   38G  24% /\n/dev/sdb1       100G  100G     0 100% /opt\n```\n\n### [direct] 内存使用\n- 命令：`free -m`\n```text\n              total        used        free      shared  buff/cache   available\nMem:          16000        4210        9120         120        2670       11340\n```\n\n### [direct] 目标模块进程 (xanole)\n- 命令：`ps -ef | grep -Ei 'xanole' | grep -v grep`\n```text\nroot      14210     1  2 08:00 ?        00:12:44 /opt/bin/xanole -c /opt/conf/xanole.yaml\n```",
+    "ok_count": 3,
+    "total": 3
+  },
+  "commands": [
+    {
+      "node": "direct",
+      "command": "df -h / /opt",
+      "exit_code": 0,
+      "stdout": "Filesystem      Size  Used Avail Use% Mounted on\n/dev/sda1        50G   12G   38G  24% /\n/dev/sdb1       100G  100G     0 100% /opt\n",
+      "duration_ms": 12
+    },
+    {
+      "node": "direct",
+      "command": "du -sh /opt/log/*",
+      "prefix": "du -sh /opt/log",
+      "exit_code": 0,
+      "stdout": "86G\t/opt/log/xanole_debug.log\n120M\t/opt/log/xanole.log\n",
+      "duration_ms": 25
+    },
+    {
+      "node": "direct",
+      "command": "tail -n 50 /opt/log/xanole.log",
+      "prefix": "tail -n",
+      "exit_code": 0,
+      "stdout": "2026-12-20 10:12:01 ERROR [writer] write /opt/data/cache.db: no space left on device\n2026-12-20 10:12:06 ERROR [writer] flush point 1号主变测点 failed: no space left on device\n",
+      "duration_ms": 18
+    },
+    {
+      "node": "direct",
+      "command": "ls -la /var/log/xanole.log",
+      "exit_code": 2,
+      "stdout": "",
+      "stderr": "ls: cannot access '/var/log/xanole.log': No such file or directory\n",
+      "duration_ms": 8
+    },
+    {
+      "node": "*",
+      "command": "systemctl status xanole",
+      "exit_code": 0,
+      "stdout": "● xanole.service - Xanole Telemetry Collector\n   Loaded: loaded (/etc/systemd/system/xanole.service; enabled)\n   Active: active (running) since Sun 2026-12-20 08:00:00 CST\n",
+      "duration_ms": 15
+    }
+  ]
+}

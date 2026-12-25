@@ -229,9 +229,12 @@ func (s *sessionService) applyAgentOverridesToChatManage(
 	// Ensure defaults are set
 	customAgent.EnsureDefaults()
 	opsPolicy := opsinspect.ResolvePolicy(customAgent.Config.OpsMode, customAgent.Config.OpsPolicy)
+	boundaryStrategy := customAgent.Config.EffectiveBoundaryStrategy(opsPolicy.RelaxQAGuard)
 	cm.KnowledgeOnly = customAgent.Config.KnowledgeOnly
 	cm.OpsMode = opsinspect.NormalizeOpsMode(customAgent.Config.OpsMode)
-	cm.RelaxQAGuard = opsPolicy.RelaxQAGuard
+	cm.BoundaryStrategy = boundaryStrategy
+	cm.RelaxQAGuard = boundaryStrategy == types.BoundaryStrategyHelpfulClues ||
+		boundaryStrategy == types.BoundaryStrategyOpenFallback
 
 	// Resolve inherited templates at request time; saved custom text remains authoritative.
 	systemPrompt, contextTemplate := s.cfg.ResolveCustomAgentPrompts(customAgent)
@@ -306,16 +309,33 @@ func (s *sessionService) applyAgentOverridesToChatManage(
 	if customAgent.Config.FallbackPrompt != "" {
 		cm.FallbackPrompt = customAgent.Config.FallbackPrompt
 	}
-	if cm.KnowledgeOnly && !cm.RelaxQAGuard {
+	strictGrounding := boundaryStrategy == types.BoundaryStrategyStrictRefuse || (cm.KnowledgeOnly && !cm.RelaxQAGuard)
+	if strictGrounding {
 		cm.FallbackStrategy = types.FallbackStrategyFixed
 		cm.WebSearchEnabled = false
-		cm.SummaryConfig.Prompt += "\n仅依据本轮检索到的知识库内容给出处理步骤。历史回答、图片和附件仅用于理解问题，不是解决方案的权威依据。不得沿用未经本轮文档验证的旧建议；依据不足时明确说明，禁止编造报错、命令或操作步骤。"
 	}
+	// Unified prompt assembly shared with ReAct (session_agent_qa.go).
 	if strings.TrimSpace(systemPrompt) != "" {
-		cm.SummaryConfig.Prompt = opsinspect.ApplyPromptWithOpsContext(cm.SummaryConfig.Prompt, opsinspect.TurnContextFromContext(ctx))
-	} else if tc := opsinspect.TurnContextFromContext(ctx); tc != nil {
-		if opsPrompt := opsinspect.BuildSystemPrompt(tc); opsPrompt != "" {
-			cm.SummaryConfig.Prompt += opsPrompt
+		assembled := opsinspect.AssemblePrompt(opsinspect.PromptAssembleRequest{
+			BasePrompt:            cm.SummaryConfig.Prompt,
+			TurnContext:           opsinspect.TurnContextFromContext(ctx),
+			AppendStrictGrounding: strictGrounding,
+		})
+		cm.SummaryConfig.Prompt = assembled.Prompt
+	} else {
+		baseForFallback := cm.SummaryConfig.Prompt
+		if strictGrounding {
+			baseForFallback += "\n仅依据本轮检索到的知识库内容给出处理步骤。历史回答、图片和附件仅用于理解问题，不是解决方案的权威依据。不得沿用未经本轮文档验证的旧建议；依据不足时明确说明，禁止编造报错、命令或操作步骤。"
+		}
+		assembled := opsinspect.AssemblePrompt(opsinspect.PromptAssembleRequest{
+			BasePrompt:         "",
+			FallbackBasePrompt: baseForFallback,
+			TurnContext:        opsinspect.TurnContextFromContext(ctx),
+		})
+		if assembled.Prompt != "" {
+			cm.SummaryConfig.Prompt = assembled.Prompt
+		} else {
+			cm.SummaryConfig.Prompt = baseForFallback
 		}
 	}
 

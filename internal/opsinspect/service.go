@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -67,8 +68,10 @@ type KBConflictInput struct {
 // Service manages tenant ops settings, shared per-group ONES/NPC incident contexts,
 // local <project>/<ticket>/ persistence, read-only SSH execution, and KB conflict reporting.
 type Service struct {
-	db *gorm.DB
-	fs *FSStore
+	db       *gorm.DB
+	fs       *FSStore
+	execMu   sync.RWMutex
+	executor RemoteCommandExecutor
 }
 
 // NewService constructs a Service using OPS_WORKSPACE_ROOT (default ./data/ops-workspaces).
@@ -86,7 +89,46 @@ func NewServiceWithRoot(db *gorm.DB, workspaceRoot string) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Service{db: db, fs: fs}, nil
+	return &Service{
+		db:       db,
+		fs:       fs,
+		executor: NewLiveSSHExecutor(),
+	}, nil
+}
+
+// SetExecutor replaces the default RemoteCommandExecutor (defaults to LiveSSHExecutor).
+// For concurrent offline evaluation runs, prefer opsinspect.WithRemoteCommandExecutor(ctx, exec).
+func (s *Service) SetExecutor(exec RemoteCommandExecutor) {
+	if s == nil {
+		return
+	}
+	s.execMu.Lock()
+	defer s.execMu.Unlock()
+	if exec == nil {
+		s.executor = NewLiveSSHExecutor()
+		return
+	}
+	s.executor = exec
+}
+
+// Executor returns the currently configured default RemoteCommandExecutor.
+func (s *Service) Executor() RemoteCommandExecutor {
+	if s == nil {
+		return NewLiveSSHExecutor()
+	}
+	s.execMu.RLock()
+	defer s.execMu.RUnlock()
+	if s.executor == nil {
+		return NewLiveSSHExecutor()
+	}
+	return s.executor
+}
+
+func (s *Service) executorFor(ctx context.Context) RemoteCommandExecutor {
+	if exec := RemoteCommandExecutorFromContext(ctx); exec != nil {
+		return exec
+	}
+	return s.Executor()
 }
 
 // WorkspaceRoot returns the server-side local persistence root directory.
@@ -762,7 +804,18 @@ func (s *Service) RecordAssistantTurn(ctx context.Context, tc *TurnContext, assi
 	}
 
 	_, _ = s.fs.SaveReport(incPKey, incSKey, inc.RoundCount, tc.TraceID, fullReport)
-	_, _, _ = s.fs.EnsureTicketDir(inc)
+	cfgSHA := tc.ConfigSHA256
+	promptSHA := tc.PromptSHA256
+	cfgRefs := tc.ConfigRefs
+	if cfgSHA == "" {
+		if snap := types.EffectiveConfigSnapshotFromContext(ctx); snap != nil {
+			cfgSHA = snap.ConfigSHA256
+			promptSHA = snap.PromptSHA256
+			refsCopy := snap.Refs
+			cfgRefs = &refsCopy
+		}
+	}
+	_, _, _ = s.fs.EnsureTicketDirWithSnapshot(inc, cfgSHA, promptSHA, cfgRefs)
 	if sameActiveBinding {
 		return s.upsertContext(ctx, inc)
 	}
@@ -866,6 +919,10 @@ func writeContextBullets(b *strings.Builder, inc *OpsIncidentContext, includeNPC
 }
 
 func (s *Service) resolveSSHParams(ctx context.Context, tc *TurnContext) (endpoint, user, pass, credSource string, defaultPort, maxCalls int, allowedCIDRs, deployMode string, modules []string, err error) {
+	return s.resolveSSHParamsWithOpts(ctx, tc, true)
+}
+
+func (s *Service) resolveSSHParamsWithOpts(ctx context.Context, tc *TurnContext, requireCreds bool) (endpoint, user, pass, credSource string, defaultPort, maxCalls int, allowedCIDRs, deployMode string, modules []string, err error) {
 	if tc == nil || tc.Context == nil {
 		return "", "", "", "", 0, 0, "", "", nil, errors.New("当前会话未绑定群工单/NPC 上下文，无法执行远程只读排查")
 	}
@@ -886,7 +943,7 @@ func (s *Service) resolveSSHParams(ctx context.Context, tc *TurnContext) (endpoi
 	}
 	if strings.TrimSpace(inc.SSHPasswordEnc) != "" {
 		pass = decryptSecret(inc.SSHPasswordEnc)
-		if pass == "" {
+		if pass == "" && requireCreds {
 			return "", "", "", "", 0, 0, "", "", nil, errors.New("上下文中的自定义 SSH 密码解密失败（可能 SYSTEM_AES_KEY 已变更），请重新在对话中发送 SSH 账号与密码")
 		}
 		credSource = "context"
@@ -894,7 +951,7 @@ func (s *Service) resolveSSHParams(ctx context.Context, tc *TurnContext) (endpoi
 		pass = decryptSecret(settings.DefaultSSHPasswordEnc)
 		credSource = "default"
 	}
-	if pass == "" {
+	if pass == "" && requireCreds {
 		return "", "", "", "", 0, 0, "", "", nil, errors.New("未配置 SSH 密码：请管理员在「系统设置 → 运维排查设置」配置默认 SSH 密码，或在群消息中临时提供 SSH 凭据")
 	}
 	deployMode = nonEmpty(inc.DeployMode, "single")
@@ -919,14 +976,21 @@ func (s *Service) loadCommandPolicy(ctx context.Context, tenantID uint64) sshgua
 	}
 }
 
-// ExecutePreflight runs concurrent read-only preflight checks against the bound NPC endpoint.
-func (s *Service) ExecutePreflight(ctx context.Context, tc *TurnContext) (string, int, int, error) {
-	endpoint, user, pass, credSource, port, _, allowed, deployMode, modules, err := s.resolveSSHParams(ctx, tc)
+func (s *Service) buildTargetSpec(ctx context.Context, tc *TurnContext, exec RemoteCommandExecutor) (TargetSpec, error) {
+	requireCreds := executorRequiresCredentials(exec)
+	endpoint, user, pass, credSource, port, maxCalls, allowed, deployMode, modules, err := s.resolveSSHParamsWithOpts(ctx, tc, requireCreds)
 	if err != nil {
-		return "", 0, 0, err
+		return TargetSpec{}, err
 	}
 	onAudit := s.makeAuditCallback(ctx, tc)
-	return sshguard.RunPreflightTriage(ctx, sshguard.PreflightOptions{
+	countUsed := func() int {
+		if s != nil && s.fs != nil && tc != nil && tc.Context != nil && tc.Context.HasDirectoryKeys() {
+			pKey, sKey := tc.Context.WorkspaceDirKeys()
+			return s.fs.ReadAuditCount(pKey, sKey, tc.TraceID)
+		}
+		return 0
+	}
+	return TargetSpec{
 		Endpoint:         endpoint,
 		Username:         user,
 		Password:         pass,
@@ -936,37 +1000,94 @@ func (s *Service) ExecutePreflight(ctx context.Context, tc *TurnContext) (string
 		Modules:          modules,
 		AllowedTargets:   allowed,
 		CommandPolicy:    s.loadCommandPolicy(ctx, tc.TenantID),
+		MaxCalls:         maxCalls,
 		OnAudit:          onAudit,
-	})
+		CountUsedCalls:   countUsed,
+	}, nil
 }
 
-// ExecuteReadOnlySSH validates and executes a single read-only command over SSH.
+// ExecutePreflight runs concurrent read-only preflight checks against the bound NPC endpoint.
+// Security invariant: sshguard target validation runs BEFORE delegating to RemoteCommandExecutor.
+func (s *Service) ExecutePreflight(ctx context.Context, tc *TurnContext) (string, int, int, error) {
+	exec := s.executorFor(ctx)
+	target, err := s.buildTargetSpec(ctx, tc, exec)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	host, _ := sshguard.ParseHostPort(target.Endpoint, target.DefaultPort)
+	if err := sshguard.ValidateAllowedTarget(host, target.AllowedTargets); err != nil {
+		emitBlockedAudit(target.OnAudit, target, "direct", "direct", "preflight", err.Error(), time.Now())
+		return "", 0, 0, err
+	}
+	snap, err := exec.RunPreflight(ctx, target)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	return snap.Summary, snap.OKCount, snap.Total, nil
+}
+
+// ExecuteReadOnlySSH validates and executes a single read-only command via the configured RemoteCommandExecutor.
+// Security invariant: sshguard target allowlist, read-only command validation, call budget, and
+// multi-hop route validation ALWAYS run BEFORE invoking RemoteCommandExecutor (never bypassed in replay mode).
 func (s *Service) ExecuteReadOnlySSH(ctx context.Context, tc *TurnContext, command, node string, hops []string, rawOutput bool) (sshguard.ExecuteResult, error) {
-	endpoint, user, pass, credSource, port, maxCalls, allowed, deployMode, _, err := s.resolveSSHParams(ctx, tc)
+	exec := s.executorFor(ctx)
+	target, err := s.buildTargetSpec(ctx, tc, exec)
 	if err != nil {
 		return sshguard.ExecuteResult{}, err
 	}
-	cli := sshguard.NewClient(sshguard.ClientOptions{
-		Endpoint:         endpoint,
-		Username:         user,
-		Password:         pass,
-		CredentialSource: credSource,
-		DefaultPort:      port,
-		DeployMode:       deployMode,
-		AllowedTargets:   allowed,
-		CommandPolicy:    s.loadCommandPolicy(ctx, tc.TenantID),
-		MaxCalls:         maxCalls,
-		CompressLogs:     true,
-		CountUsedCalls: func() int {
-			if tc.Context != nil && tc.Context.HasDirectoryKeys() {
-				pKey, sKey := tc.Context.WorkspaceDirKeys()
-				return s.fs.ReadAuditCount(pKey, sKey, tc.TraceID)
-			}
-			return 0
-		},
-		OnAudit: s.makeAuditCallback(ctx, tc),
+	if strings.TrimSpace(node) == "" {
+		node = "direct"
+	}
+	start := time.Now()
+
+	// 1. Target CIDR allowlist guard (pre-executor)
+	host, _ := sshguard.ParseHostPort(target.Endpoint, target.DefaultPort)
+	if err := sshguard.ValidateAllowedTarget(host, target.AllowedTargets); err != nil {
+		emitBlockedAudit(target.OnAudit, target, node, "direct", command, err.Error(), start)
+		return sshguard.ExecuteResult{}, err
+	}
+
+	// 2. Read-only command whitelist & shell-injection guard (pre-executor)
+	validated, err := sshguard.ValidateReadOnlyCommandWithPolicy(command, target.CommandPolicy)
+	if err != nil {
+		emitBlockedAudit(target.OnAudit, target, node, "direct", command, err.Error(), start)
+		return sshguard.ExecuteResult{}, err
+	}
+
+	// 3. Per-turn step budget guard (pre-executor)
+	var usedCalls int
+	if target.MaxCalls > 0 && target.CountUsedCalls != nil {
+		usedCalls = target.CountUsedCalls()
+		if usedCalls >= target.MaxCalls {
+			msg := fmt.Sprintf("本轮只读查询步数预算已用完（%d/%d），请立即收敛并基于现有证据输出阶段结论与候选方向。", usedCalls, target.MaxCalls)
+			emitBlockedAudit(target.OnAudit, target, node, "direct", validated, msg, start)
+			return sshguard.ExecuteResult{}, &sshguard.ReadOnlyError{Reason: msg}
+		}
+	}
+
+	// 4. Multi-hop route syntax guard (pre-executor)
+	effectiveHops := hops
+	if len(effectiveHops) == 0 && (node == "master" || node == "slave") {
+		effectiveHops = []string{node}
+	}
+	remoteCmd, route, err := sshguard.BuildMultiHopRemoteCommand(validated, effectiveHops, target.DeployMode)
+	if err != nil {
+		emitBlockedAudit(target.OnAudit, target, node, "direct", validated, err.Error(), start)
+		return sshguard.ExecuteResult{}, err
+	}
+
+	return exec.RunReadOnlyCommand(ctx, target, validated, ExecOpts{
+		Node:           node,
+		Hops:           effectiveHops,
+		Route:          route,
+		WrappedCommand: remoteCmd,
+		RawOutput:      rawOutput,
+		CompressLogs:   true,
+		UsedCalls:      usedCalls,
+		MaxCalls:       target.MaxCalls,
+		OnAudit:        target.OnAudit,
+		CountUsedCalls: target.CountUsedCalls,
 	})
-	return cli.Execute(ctx, command, node, hops, rawOutput)
 }
 
 func (s *Service) makeAuditCallback(ctx context.Context, tc *TurnContext) func(sshguard.AuditEntry) {
@@ -1029,23 +1150,28 @@ func (s *Service) ReportKBConflict(ctx context.Context, tc *TurnContext, input K
 	}
 
 	var tenantID uint64
-	var userID, sessionID, channelID, agentID, kbID, projectName, ticketNo, sessionDirKey, traceID string
+	var userID, sessionID, channelID, agentID, kbID, projectName, ticketNo, sessionDirKey, traceID, configSHA256 string
 	if tc != nil {
 		tenantID = tc.TenantID
 		userID = tc.UserID
 		sessionID = tc.SessionID
 		channelID = tc.ChannelID
 		agentID = tc.AgentID
-		kbID = tc.KnowledgeBaseID
+		kbID = strings.TrimSpace(tc.KnowledgeBaseID)
 		traceID = tc.TraceID
+		configSHA256 = strings.TrimSpace(tc.ConfigSHA256)
 		if tc.Context != nil {
 			projectName, sessionDirKey = tc.Context.WorkspaceDirKeys()
 			ticketNo = tc.Context.TicketNo
 		}
 	}
-	if strings.TrimSpace(input.KnowledgeBaseID) != "" {
-		kbID = strings.TrimSpace(input.KnowledgeBaseID)
+	if configSHA256 == "" {
+		if snap := types.EffectiveConfigSnapshotFromContext(ctx); snap != nil {
+			configSHA256 = strings.TrimSpace(snap.ConfigSHA256)
+		}
 	}
+	// D2 (§3.9): Conflict reporting target KB is fixed to the agent's single bound KB
+	// (passed via tc.KnowledgeBaseID). Any model-supplied input.KnowledgeBaseID is ignored.
 	if len(sessionID) > 36 {
 		sessionID = sessionID[:36]
 	}
@@ -1093,6 +1219,7 @@ func (s *Service) ReportKBConflict(ctx context.Context, tc *TurnContext, input K
 		Answer:          RedactInlineCredentials(kbClaim),
 		Reason:          reasonBuf.String(),
 		Status:          types.AnswerFeedbackPending,
+		ConfigSHA256:    configSHA256,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
@@ -1126,6 +1253,7 @@ func (s *Service) ReportKBConflict(ctx context.Context, tc *TurnContext, input K
 		"project_name":      projectName,
 		"ticket_no":         ticketNo,
 		"knowledge_base_id": kbID,
+		"config_sha256":     configSHA256,
 		"conflict_summary":  summary,
 	})
 

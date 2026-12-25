@@ -2,6 +2,7 @@ package im
 
 import (
 	"crypto/sha256"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -13,25 +14,83 @@ import (
 	"gorm.io/gorm"
 )
 
+// SlashCommandList stores a nullable JSON array of blocked IM slash commands.
+// A nil pointer on IMChannel means "unset on channel (fall back to legacy Agent OpsPolicy)";
+// a pointer to an empty slice means "explicitly configured to block no commands".
+type SlashCommandList []string
+
+// Value implements driver.Valuer.
+func (s SlashCommandList) Value() (driver.Value, error) {
+	if s == nil {
+		return "[]", nil
+	}
+	b, err := json.Marshal([]string(s))
+	if err != nil {
+		return nil, err
+	}
+	return string(b), nil
+}
+
+// Scan implements sql.Scanner.
+func (s *SlashCommandList) Scan(value interface{}) error {
+	if value == nil {
+		*s = nil
+		return nil
+	}
+	var raw []byte
+	switch v := value.(type) {
+	case []byte:
+		raw = v
+	case string:
+		raw = []byte(v)
+	default:
+		return fmt.Errorf("unsupported SlashCommandList scan type %T", value)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		*s = nil
+		return nil
+	}
+	var items []string
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+		return err
+	}
+	if items == nil {
+		items = []string{}
+	}
+	*s = SlashCommandList(items)
+	return nil
+}
+
 // IMChannel represents an IM channel configuration stored in the database.
 // Each channel binds to an agent and contains platform-specific credentials.
 type IMChannel struct {
-	ID              string         `json:"id"          gorm:"type:varchar(36);primaryKey;default:uuid_generate_v4()"`
-	TenantID        uint64         `json:"tenant_id"   gorm:"not null;index:idx_im_channels_tenant"`
-	AgentID         string         `json:"agent_id"    gorm:"type:varchar(36);not null;index:idx_im_channels_agent"`
-	Platform        string         `json:"platform"    gorm:"type:varchar(20);not null"`
-	Name            string         `json:"name"        gorm:"type:varchar(255);not null;default:''"`
-	Enabled         bool           `json:"enabled"     gorm:"not null;default:true"`
-	Mode            string         `json:"mode"        gorm:"type:varchar(20);not null;default:'websocket'"`
-	OutputMode      string         `json:"output_mode"       gorm:"type:varchar(20);not null;default:'stream'"`
-	Locale          string         `json:"locale"            gorm:"type:varchar(16);not null;default:''"`
-	KnowledgeBaseID string         `json:"knowledge_base_id" gorm:"type:varchar(36);default:''"`
-	BotIdentity     string         `json:"bot_identity"      gorm:"type:varchar(255);not null;default:'';uniqueIndex:idx_im_channels_bot_identity,where:deleted_at IS NULL AND bot_identity != ''"`
-	SessionMode     string         `json:"session_mode"      gorm:"type:varchar(20);not null;default:'user'"`
-	Credentials     Credentials    `json:"-"                 gorm:"type:jsonb;not null;default:'{}'"`
-	CreatedAt       time.Time      `json:"created_at"`
-	UpdatedAt       time.Time      `json:"updated_at"`
-	DeletedAt       gorm.DeletedAt `json:"deleted_at"  gorm:"index"`
+	ID         string `json:"id"          gorm:"type:varchar(36);primaryKey;default:uuid_generate_v4()"`
+	TenantID   uint64 `json:"tenant_id"   gorm:"not null;index:idx_im_channels_tenant"`
+	AgentID    string `json:"agent_id"    gorm:"type:varchar(36);not null;index:idx_im_channels_agent"`
+	Platform   string `json:"platform"    gorm:"type:varchar(20);not null"`
+	Name       string `json:"name"        gorm:"type:varchar(255);not null;default:''"`
+	Enabled    bool   `json:"enabled"     gorm:"not null;default:true"`
+	Mode       string `json:"mode"        gorm:"type:varchar(20);not null;default:'websocket'"`
+	OutputMode string `json:"output_mode"       gorm:"type:varchar(20);not null;default:'stream'"`
+	Locale     string `json:"locale"            gorm:"type:varchar(16);not null;default:''"`
+	// KnowledgeBaseID is the channel file-write target knowledge base ("渠道文件写入目标知识库"):
+	// files sent in IM are automatically ingested here when AutoIngestFiles is enabled.
+	// It does NOT govern QA retrieval scope (owned by CustomAgent.Config.KnowledgeBases)
+	// and is NOT used as the KB conflict reporting target (D2).
+	KnowledgeBaseID string `json:"knowledge_base_id" gorm:"type:varchar(36);default:''"`
+	BotIdentity     string `json:"bot_identity"      gorm:"type:varchar(255);not null;default:'';uniqueIndex:idx_im_channels_bot_identity,where:deleted_at IS NULL AND bot_identity != ''"`
+	SessionMode     string `json:"session_mode"      gorm:"type:varchar(20);not null;default:'user'"`
+	// Channel-level interaction controls (L4). Nil pointer means unset -> fallback to legacy Agent OpsPolicy.
+	AllowDM              *bool             `json:"allow_dm,omitempty"               gorm:"column:allow_dm"`
+	DMBlockedMessage     string            `json:"dm_blocked_message,omitempty"     gorm:"column:dm_blocked_message;type:text;not null;default:''"`
+	AutoIngestFiles      *bool             `json:"auto_ingest_files,omitempty"      gorm:"column:auto_ingest_files"`
+	BlockedSlashCommands *SlashCommandList `json:"blocked_slash_commands,omitempty" gorm:"column:blocked_slash_commands;type:jsonb"`
+	BlockedCommandReply  string            `json:"blocked_command_reply,omitempty"  gorm:"column:blocked_command_reply;type:text;not null;default:''"`
+	Credentials          Credentials       `json:"-"                 gorm:"type:jsonb;not null;default:'{}'"`
+	CreatedAt            time.Time         `json:"created_at"`
+	UpdatedAt            time.Time         `json:"updated_at"`
+	DeletedAt            gorm.DeletedAt    `json:"deleted_at"  gorm:"index"`
 }
 
 func (IMChannel) TableName() string {
@@ -54,6 +113,11 @@ type IMChannelSummary struct {
 	KnowledgeBaseID       string    `json:"knowledge_base_id"`
 	BotIdentity           string    `json:"bot_identity"`
 	SessionMode           string    `json:"session_mode"`
+	AllowDM               *bool     `json:"allow_dm,omitempty"`
+	DMBlockedMessage      string    `json:"dm_blocked_message,omitempty"`
+	AutoIngestFiles       *bool     `json:"auto_ingest_files,omitempty"`
+	BlockedSlashCommands  *[]string `json:"blocked_slash_commands,omitempty"`
+	BlockedCommandReply   string    `json:"blocked_command_reply,omitempty"`
 	CredentialsConfigured bool      `json:"credentials_configured"`
 	CreatedAt             time.Time `json:"created_at"`
 	UpdatedAt             time.Time `json:"updated_at"`
@@ -61,6 +125,14 @@ type IMChannelSummary struct {
 
 // SummarizeIMChannel converts a stored channel into its list response shape.
 func SummarizeIMChannel(ch IMChannel) IMChannelSummary {
+	var blocked *[]string
+	if ch.BlockedSlashCommands != nil {
+		cp := append([]string(nil), (*ch.BlockedSlashCommands)...)
+		if cp == nil {
+			cp = []string{}
+		}
+		blocked = &cp
+	}
 	return IMChannelSummary{
 		ID:                    ch.ID,
 		TenantID:              ch.TenantID,
@@ -74,6 +146,11 @@ func SummarizeIMChannel(ch IMChannel) IMChannelSummary {
 		KnowledgeBaseID:       ch.KnowledgeBaseID,
 		BotIdentity:           sanitizeBotIdentityForResponse(ch.BotIdentity),
 		SessionMode:           ch.SessionMode,
+		AllowDM:               ch.AllowDM,
+		DMBlockedMessage:      ch.DMBlockedMessage,
+		AutoIngestFiles:       ch.AutoIngestFiles,
+		BlockedSlashCommands:  blocked,
+		BlockedCommandReply:   ch.BlockedCommandReply,
 		CredentialsConfigured: imCredentialsConfigured(ch.Credentials),
 		CreatedAt:             ch.CreatedAt,
 		UpdatedAt:             ch.UpdatedAt,

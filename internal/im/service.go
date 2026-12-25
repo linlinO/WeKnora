@@ -1689,6 +1689,11 @@ func sameChannelRuntimeConfig(cached, fresh *IMChannel) bool {
 		cached.Locale == fresh.Locale &&
 		cached.KnowledgeBaseID == fresh.KnowledgeBaseID &&
 		cached.SessionMode == fresh.SessionMode &&
+		reflect.DeepEqual(cached.AllowDM, fresh.AllowDM) &&
+		cached.DMBlockedMessage == fresh.DMBlockedMessage &&
+		reflect.DeepEqual(cached.AutoIngestFiles, fresh.AutoIngestFiles) &&
+		reflect.DeepEqual(cached.BlockedSlashCommands, fresh.BlockedSlashCommands) &&
+		cached.BlockedCommandReply == fresh.BlockedCommandReply &&
 		equalChannelCredentials(cached.Credentials, fresh.Credentials)
 }
 
@@ -1863,19 +1868,15 @@ func (s *Service) HandleMessage(ctx context.Context, msg *IncomingMessage, chann
 		}
 	}
 
-	// Early DM interception for ops-mode bots so private chats do not create dirty sessions.
-	opsPolicy := resolveOpsPolicy(customAgent)
-	if opsPolicy.Enabled && opsPolicy.BlockIMDM && (msg.ChatType != ChatTypeGroup || strings.TrimSpace(msg.ChatID) == "") {
-		if _, handled, gateErr := s.handleOpsInspectGate(sessionCtx, msg, adapter, channel, "", customAgent); handled {
-			return gateErr
-		}
+	// Early DM interception (channel AllowDM > Agent legacy OpsPolicy.BlockIMDM)
+	// so blocked private chats do not create dirty sessions.
+	if allowDM, dmReply := effectiveAllowDM(channel, customAgent); !allowDM && (msg.ChatType != ChatTypeGroup || strings.TrimSpace(msg.ChatID) == "") {
+		_ = adapter.SendReply(sessionCtx, msg, &ReplyMessage{Content: dmReply, IsFinal: true})
+		return nil
 	}
 
-	// 3. Resolve or create a WeKnora session (ops-mode bots share group sessions when configured).
+	// 3. Resolve or create a WeKnora session; IMChannel.SessionMode is the single source of truth.
 	effectiveSessionMode := channel.SessionMode
-	if opsPolicy.Enabled && opsPolicy.GroupSharedSession && msg.ChatType == ChatTypeGroup {
-		effectiveSessionMode = string(SessionModeGroup)
-	}
 	channelSession, err := s.resolveSession(sessionCtx, msg, tenantID, agentID, channelID, effectiveSessionMode)
 	if err != nil {
 		return fmt.Errorf("resolve session: %w", err)
@@ -2074,8 +2075,7 @@ func (s *Service) executeQARequest(req *qaRequest) {
 		return
 	}
 	if req.channel.KnowledgeBaseID != "" && downloaded != nil {
-		reqOpsPolicy := resolveOpsPolicy(req.agent)
-		if !(reqOpsPolicy.Enabled && reqOpsPolicy.BlockDirectKBWrite) {
+		if effectiveAutoIngestFiles(req.channel, req.agent) {
 			go s.processDownloadedFileToKnowledgeBase(
 				context.WithoutCancel(ctx), req.channel, downloaded,
 			)
@@ -3322,20 +3322,26 @@ func (s *Service) ListChannelsByAgent(agentID string, tenantID uint64) ([]IMChan
 // Credentials are intentionally omitted so this type is safe to return from the
 // tenant-scoped list endpoint.
 type ChannelWithAgent struct {
-	ID          string    `json:"id"`
-	TenantID    uint64    `json:"tenant_id"`
-	AgentID     string    `json:"agent_id"`
-	AgentName   string    `json:"agent_name"`
-	Platform    string    `json:"platform"`
-	Name        string    `json:"name"`
-	Enabled     bool      `json:"enabled"`
-	Mode        string    `json:"mode"`
-	OutputMode  string    `json:"output_mode"`
-	Locale      string    `json:"locale"`
-	SessionMode string    `json:"session_mode"`
-	BotIdentity string    `json:"bot_identity"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID                   string            `json:"id"`
+	TenantID             uint64            `json:"tenant_id"`
+	AgentID              string            `json:"agent_id"`
+	AgentName            string            `json:"agent_name"`
+	Platform             string            `json:"platform"`
+	Name                 string            `json:"name"`
+	Enabled              bool              `json:"enabled"`
+	Mode                 string            `json:"mode"`
+	OutputMode           string            `json:"output_mode"`
+	Locale               string            `json:"locale"`
+	KnowledgeBaseID      string            `json:"knowledge_base_id"`
+	SessionMode          string            `json:"session_mode"`
+	AllowDM              *bool             `json:"allow_dm,omitempty"`
+	DMBlockedMessage     string            `json:"dm_blocked_message,omitempty"`
+	AutoIngestFiles      *bool             `json:"auto_ingest_files,omitempty"`
+	BlockedSlashCommands *SlashCommandList `json:"blocked_slash_commands,omitempty"`
+	BlockedCommandReply  string            `json:"blocked_command_reply,omitempty"`
+	BotIdentity          string            `json:"bot_identity"`
+	CreatedAt            time.Time         `json:"created_at"`
+	UpdatedAt            time.Time         `json:"updated_at"`
 }
 
 // ListChannelsByTenant returns all non-deleted IM channels in the given tenant,
@@ -3350,7 +3356,10 @@ func (s *Service) ListChannelsByTenant(ctx context.Context, tenantID uint64) ([]
 		Select(`c.id, c.tenant_id, c.agent_id,
                 COALESCE(a.name, '') AS agent_name,
                 c.platform, c.name, c.enabled, c.mode, c.output_mode, c.locale,
-                c.session_mode, c.bot_identity, c.created_at, c.updated_at`).
+                c.knowledge_base_id, c.session_mode,
+                c.allow_dm, c.dm_blocked_message, c.auto_ingest_files,
+                c.blocked_slash_commands, c.blocked_command_reply,
+                c.bot_identity, c.created_at, c.updated_at`).
 		Joins(`LEFT JOIN custom_agents AS a
                ON a.id = c.agent_id AND a.tenant_id = c.tenant_id AND a.deleted_at IS NULL`).
 		Where("c.tenant_id = ? AND c.deleted_at IS NULL", tenantID)
@@ -3460,17 +3469,22 @@ func (s *Service) UpdateChannel(channel *IMChannel) error {
 	res := s.db.Model(&IMChannel{}).
 		Where("id = ? AND tenant_id = ? AND deleted_at IS NULL", channel.ID, channel.TenantID).
 		UpdateColumns(map[string]any{
-			"name":              channel.Name,
-			"mode":              channel.Mode,
-			"output_mode":       channel.OutputMode,
-			"locale":            channel.Locale,
-			"session_mode":      channel.SessionMode,
-			"knowledge_base_id": channel.KnowledgeBaseID,
-			"enabled":           channel.Enabled,
-			"agent_id":          channel.AgentID,
-			"bot_identity":      channel.BotIdentity,
-			"credentials":       channel.Credentials,
-			"updated_at":        now,
+			"name":                   channel.Name,
+			"mode":                   channel.Mode,
+			"output_mode":            channel.OutputMode,
+			"locale":                 channel.Locale,
+			"session_mode":           channel.SessionMode,
+			"knowledge_base_id":      channel.KnowledgeBaseID,
+			"allow_dm":               channel.AllowDM,
+			"dm_blocked_message":     channel.DMBlockedMessage,
+			"auto_ingest_files":      channel.AutoIngestFiles,
+			"blocked_slash_commands": channel.BlockedSlashCommands,
+			"blocked_command_reply":  channel.BlockedCommandReply,
+			"enabled":                channel.Enabled,
+			"agent_id":               channel.AgentID,
+			"bot_identity":           channel.BotIdentity,
+			"credentials":            channel.Credentials,
+			"updated_at":             now,
 		})
 	if res.Error != nil {
 		return res.Error
@@ -3512,15 +3526,20 @@ func (s *Service) UpdateChannelMetadata(channel *IMChannel, modeChanged bool) er
 
 	now := time.Now()
 	cols := map[string]any{
-		"name":              channel.Name,
-		"mode":              channel.Mode,
-		"output_mode":       channel.OutputMode,
-		"locale":            channel.Locale,
-		"session_mode":      channel.SessionMode,
-		"knowledge_base_id": channel.KnowledgeBaseID,
-		"enabled":           channel.Enabled,
-		"agent_id":          channel.AgentID,
-		"updated_at":        now,
+		"name":                   channel.Name,
+		"mode":                   channel.Mode,
+		"output_mode":            channel.OutputMode,
+		"locale":                 channel.Locale,
+		"session_mode":           channel.SessionMode,
+		"knowledge_base_id":      channel.KnowledgeBaseID,
+		"allow_dm":               channel.AllowDM,
+		"dm_blocked_message":     channel.DMBlockedMessage,
+		"auto_ingest_files":      channel.AutoIngestFiles,
+		"blocked_slash_commands": channel.BlockedSlashCommands,
+		"blocked_command_reply":  channel.BlockedCommandReply,
+		"enabled":                channel.Enabled,
+		"agent_id":               channel.AgentID,
+		"updated_at":             now,
 	}
 	if modeChanged && imCredentialsConfigured(channel.Credentials) {
 		if err := s.checkDuplicateBot(channel, channel.ID); err != nil {

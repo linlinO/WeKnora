@@ -222,6 +222,9 @@ type QARequest struct {
 	// RunNote is appended to the system prompt of this run only: how the
 	// run was started, for runs nobody is watching.
 	RunNote string
+	// OracleContexts, when non-empty (Phase 0 evaluation override hook), skips
+	// live retrieval and feeds these gold contexts directly to the generation stage.
+	OracleContexts []string
 }
 
 // AgentResume is what a resumed run continues from.

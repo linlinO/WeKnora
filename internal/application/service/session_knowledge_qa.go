@@ -15,6 +15,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/modelcontext"
 	"github.com/Tencent/WeKnora/internal/models/chat"
+	"github.com/Tencent/WeKnora/internal/opsinspect"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
 	"github.com/Tencent/WeKnora/internal/types"
 )
@@ -65,6 +66,28 @@ func (s *sessionService) KnowledgeQA(
 		},
 	})
 	ctx = setupCtx
+
+	// Phase 3 Dual-Read: resolve bound ModelProfile / RetrievalProfile (and pointer overrides)
+	// before resolving models or applying ChatManage overrides. Legacy inline agents pass through untouched.
+	var (
+		resolvedModelRev     *types.ModelProfileRevision
+		resolvedRetrievalRev *types.RetrievalProfileRevision
+	)
+	if s.agentProfileService != nil && req.CustomAgent != nil {
+		profileTenantID := s.resolveRetrievalTenantID(ctx, req)
+		resolvedAgent, mRev, rRev, profErr := s.agentProfileService.ResolveAgentWithProfiles(ctx, profileTenantID, req.CustomAgent)
+		if profErr != nil {
+			logger.Errorf(ctx, "Failed to resolve profiles for custom agent %s: %v", req.CustomAgent.ID, profErr)
+			return fmt.Errorf("resolve agent profiles: %w", profErr)
+		}
+		if resolvedAgent != nil && resolvedAgent != req.CustomAgent {
+			reqCopy := *req
+			reqCopy.CustomAgent = resolvedAgent
+			req = &reqCopy
+		}
+		resolvedModelRev = mRev
+		resolvedRetrievalRev = rRev
+	}
 
 	// Resolve knowledge bases using shared helper
 	knowledgeBaseIDs, knowledgeIDs, err := s.resolveKnowledgeBases(ctx, req)
@@ -190,6 +213,25 @@ func (s *sessionService) KnowledgeQA(
 	// with "empty_model_id" and the answer goes out in raw retrieval order.
 	chatManage.RerankModelID = s.resolveKnowledgeQARerankModel(ctx, chatManage.RerankModelID)
 
+	// Record EffectiveConfigSnapshot for quick-answer turns (Langfuse metadata,
+	// TurnContext / incident.json, and content-addressed snapshot persistence).
+	if req.CustomAgent != nil {
+		opsPol := opsinspect.ResolvePolicy(req.CustomAgent.Config.OpsMode, req.CustomAgent.Config.OpsPolicy)
+		snap := types.ResolveEffectiveConfigWithProfiles(types.EffectiveConfigInput{
+			Agent:                    req.CustomAgent,
+			EffectiveModelID:         chatManage.ChatModelID,
+			RerankModelID:            chatManage.RerankModelID,
+			KBIDs:                    chatManage.KnowledgeBaseIDs,
+			AssembledPrompt:          chatManage.SummaryConfig.Prompt,
+			AccessLevel:              types.CapAccessLevel(req.AssistantAccess, req.CustomAgent.Config.AccessLevel),
+			CapabilityPacks:          opsinspect.CapabilityPackRefsForConfig(req.CustomAgent.Config),
+			AllowSearchWithoutRerank: req.CustomAgent.Config.EffectiveAllowSearchWithoutRerank(opsPol.Enabled),
+			BoundaryStrategy:         chatManage.BoundaryStrategy,
+			OracleContextMode:        len(req.OracleContexts) > 0,
+		}, resolvedModelRev, resolvedRetrievalRev)
+		ctx = s.recordEffectiveConfigSnapshot(ctx, retrievalTenantID, snap)
+	}
+
 	// An agent may opt out of long-term memory. The preference is per-request
 	// rather than per-user, so it travels in the context that the recall
 	// plugin reads.
@@ -207,7 +249,30 @@ func (s *sessionService) KnowledgeQA(
 	hasHistory := chatManage.MaxRounds > 0
 
 	var pipeline []types.EventType
-	if !needsRAG {
+	if len(req.OracleContexts) > 0 {
+		// Phase 0 evaluation override: skip live retrieval and feed gold oracle contexts
+		// directly into the prompt formatting & generation stages.
+		oracleResults := make([]*types.SearchResult, 0, len(req.OracleContexts))
+		for i, text := range req.OracleContexts {
+			text = strings.TrimSpace(text)
+			if text == "" {
+				continue
+			}
+			oracleResults = append(oracleResults, &types.SearchResult{
+				ID:             fmt.Sprintf("oracle-%d", i+1),
+				Content:        text,
+				Score:          1.0,
+				KnowledgeTitle: fmt.Sprintf("Oracle Context %d", i+1),
+				ChunkType:      string(types.ChunkTypeText),
+				MatchType:      types.MatchTypeEmbedding,
+			})
+		}
+		chatManage.MergeResult = oracleResults
+		pipeline = types.NewPipelineBuilder().
+			Add(types.INTO_CHAT_MESSAGE).
+			Add(types.CHAT_COMPLETION_STREAM).
+			Build()
+	} else if !needsRAG {
 		// Pure chat — no retrieval needed.
 		userContent := req.Query
 		if req.ImageDescription != "" && !chatModelSupportsVision {

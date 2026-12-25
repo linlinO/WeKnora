@@ -98,6 +98,28 @@ func (s *sessionService) AgentQA(
 		tenantInfo = &types.Tenant{ID: agentTenantID}
 	}
 
+	// Phase 3 Dual-Read: if the agent binds a versioned ModelProfile / RetrievalProfile
+	// (or pointer overrides), resolve effective config via the single unified merger without
+	// mutating the caller's CustomAgent struct. Legacy inline agents pass through untouched.
+	var (
+		resolvedModelRev     *types.ModelProfileRevision
+		resolvedRetrievalRev *types.RetrievalProfileRevision
+	)
+	if s.agentProfileService != nil && req.CustomAgent != nil {
+		resolvedAgent, mRev, rRev, profErr := s.agentProfileService.ResolveAgentWithProfiles(ctx, agentTenantID, req.CustomAgent)
+		if profErr != nil {
+			logger.Errorf(ctx, "Failed to resolve profiles for custom agent %s: %v", req.CustomAgent.ID, profErr)
+			return fmt.Errorf("resolve agent profiles: %w", profErr)
+		}
+		if resolvedAgent != nil && resolvedAgent != req.CustomAgent {
+			reqCopy := *req
+			reqCopy.CustomAgent = resolvedAgent
+			req = &reqCopy
+		}
+		resolvedModelRev = mRev
+		resolvedRetrievalRev = rRev
+	}
+
 	// Ensure defaults are set
 	req.CustomAgent.EnsureDefaults()
 
@@ -173,7 +195,7 @@ func (s *sessionService) AgentQA(
 	// actually run. A disabled KB scope makes all KB tools ineffective, so it
 	// must not force users to configure an otherwise-unused rerank model.
 	var rerankModel rerank.Reranker
-	if agentRequiresRerankModel(req.CustomAgent) {
+	if len(req.OracleContexts) == 0 && agentRequiresRerankModel(req.CustomAgent) {
 		// Rerank model is resolved purely from the agent config now.
 		// We used to fall back to ConversationConfig.RerankModelID at
 		// the tenant level, but that path encouraged "leave rerank
@@ -184,9 +206,10 @@ func (s *sessionService) AgentQA(
 		// the agent. If a Wiki-only agent doesn't need reranking,
 		// agentRequiresRerankModel() below already lets it pass.
 		rerankModelID := req.CustomAgent.Config.RerankModelID
-		if rerankModelID == "" && (types.UsesWorkspaceModelFallback(req.CustomAgent) || opsinspect.ResolvePolicy(req.CustomAgent.Config.OpsMode, req.CustomAgent.Config.OpsPolicy).Enabled) {
-			// Internal agents and ops-mode agents fall back to any workspace rerank
-			// model, or keep raw retrieval order when the workspace has none.
+		opsEnabled := opsinspect.ResolvePolicy(req.CustomAgent.Config.OpsMode, req.CustomAgent.Config.OpsPolicy).Enabled
+		if rerankModelID == "" && (types.UsesWorkspaceModelFallback(req.CustomAgent) || req.CustomAgent.Config.EffectiveAllowSearchWithoutRerank(opsEnabled)) {
+			// Internal agents and agents with AllowSearchWithoutRerank (including legacy ops-mode
+			// presets) fall back to any workspace rerank model, or keep raw retrieval order.
 			models, listErr := s.modelService.ListModels(ctx)
 			if listErr != nil {
 				logger.Warnf(ctx, "Failed to list models for agent %s rerank fallback: %v",
@@ -305,6 +328,24 @@ func (s *sessionService) AgentQA(
 		Agent: req.CustomAgent, ModelID: effectiveModelID, SandboxConfigID: pin.ConfigID,
 	})
 
+	// Build and record EffectiveConfigSnapshot before creating the agent engine so
+	// Langfuse trace metadata, incident.json, and ReportKBConflict all observe config_sha256.
+	opsPol := opsinspect.ResolvePolicy(req.CustomAgent.Config.OpsMode, req.CustomAgent.Config.OpsPolicy)
+	snap := types.ResolveEffectiveConfigWithProfiles(types.EffectiveConfigInput{
+		Agent:                    req.CustomAgent,
+		EffectiveModelID:         effectiveModelID,
+		RerankModelID:            req.CustomAgent.Config.RerankModelID,
+		KBIDs:                    agentConfig.KnowledgeBases,
+		Tools:                    agentConfig.AllowedTools,
+		AssembledPrompt:          agentConfig.SystemPrompt,
+		AccessLevel:              agentConfig.AssistantAccess,
+		CapabilityPacks:          opsinspect.CapabilityPackRefsForConfig(req.CustomAgent.Config),
+		AllowSearchWithoutRerank: req.CustomAgent.Config.EffectiveAllowSearchWithoutRerank(opsPol.Enabled),
+		BoundaryStrategy:         req.CustomAgent.Config.EffectiveBoundaryStrategy(opsPol.RelaxQAGuard),
+		OracleContextMode:        len(req.OracleContexts) > 0,
+	}, resolvedModelRev, resolvedRetrievalRev)
+	ctx = s.recordEffectiveConfigSnapshot(ctx, agentTenantID, snap)
+
 	// Create agent engine with EventBus
 	logger.Info(ctx, "Creating agent engine")
 	engine, err := s.agentService.CreateAgentEngine(
@@ -348,12 +389,46 @@ func (s *sessionService) AgentQA(
 		// was injected directly into agentConfig.SystemPrompt so we do not duplicate hardcoded rules.
 		if !agentConfig.UseCustomSystemPrompt || strings.TrimSpace(agentConfig.SystemPrompt) == "" {
 			if opsPrompt := strings.TrimSpace(opsinspect.BuildSystemPrompt(tc)); opsPrompt != "" {
+				if len(req.OracleContexts) > 0 {
+					var ob strings.Builder
+					ob.WriteString("<oracle_contexts>\n")
+					for i, c := range req.OracleContexts {
+						c = strings.TrimSpace(c)
+						if c == "" {
+							continue
+						}
+						fmt.Fprintf(&ob, "[Oracle %d]\n%s\n\n", i+1, c)
+					}
+					ob.WriteString("</oracle_contexts>\nAnswer strictly based on the provided oracle contexts without calling knowledge retrieval tools.")
+					if runNote != "" {
+						runNote += "\n\n" + ob.String()
+					} else {
+						runNote = ob.String()
+					}
+				}
 				if runNote != "" {
 					runNote += "\n\n" + opsPrompt
 				} else {
 					runNote = opsPrompt
 				}
 			}
+		}
+	}
+	if len(req.OracleContexts) > 0 {
+		var ob strings.Builder
+		ob.WriteString("<oracle_contexts>\n")
+		for i, c := range req.OracleContexts {
+			c = strings.TrimSpace(c)
+			if c == "" {
+				continue
+			}
+			fmt.Fprintf(&ob, "[Oracle %d]\n%s\n\n", i+1, c)
+		}
+		ob.WriteString("</oracle_contexts>\nAnswer strictly based on the provided oracle contexts without calling knowledge retrieval tools.")
+		if runNote != "" {
+			runNote += "\n\n" + ob.String()
+		} else {
+			runNote = ob.String()
 		}
 	}
 	if runNote != "" {
@@ -555,6 +630,9 @@ func (s *sessionService) buildAgentConfig(
 		RetainRetrievalHistory:        customAgent.Config.RetainRetrievalHistory,
 		OpsMode:                       opsinspect.NormalizeOpsMode(customAgent.Config.OpsMode),
 		OpsPolicy:                     customAgent.Config.OpsPolicy,
+		CapabilityPackIDs:             opsinspect.CapabilityPackRefsForConfig(customAgent.Config),
+		KBSelectionMode:               customAgent.Config.KBSelectionMode,
+		ConfiguredKnowledgeBases:      append([]string(nil), customAgent.Config.KnowledgeBases...),
 		SharedAgentReadOnly:           req.SharedAgentReadOnly,
 		AssistantAccess:               types.CapAccessLevel(req.AssistantAccess, customAgent.Config.AccessLevel),
 		// The model is always told it may call tools in parallel; without
@@ -608,19 +686,33 @@ func (s *sessionService) buildAgentConfig(
 			skillConfigID, len(tenantSkills))
 	}
 
-	// Resolve knowledge bases using shared helper
-	kbIDs, knowledgeIDs, err := s.resolveKnowledgeBases(ctx, req)
-	if err != nil {
-		return nil, err
+	// Resolve knowledge bases using shared helper (skipped in Phase 0 oracle-context evaluation mode)
+	if len(req.OracleContexts) == 0 {
+		kbIDs, knowledgeIDs, err := s.resolveKnowledgeBases(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		agentConfig.KnowledgeBases = kbIDs
+		agentConfig.KnowledgeIDs = knowledgeIDs
 	}
-	agentConfig.KnowledgeBases = kbIDs
-	agentConfig.KnowledgeIDs = knowledgeIDs
 
 	// An unset list selects the default tools; an empty one means none.
 	agentConfig.AllowedTools = tools.EffectiveAllowedTools(customAgent.Config.AllowedTools)
+	// Expand non-ops tools declared by explicit CapabilityPacks (e.g. data-analysis -> data_schema, data_analysis).
+	for _, packTool := range types.ExpandCapabilityPackTools(customAgent.Config.CapabilityPackIDs) {
+		if _, isOps := tools.OpsToolRisk(packTool); isOps {
+			continue
+		}
+		if !slices.Contains(agentConfig.AllowedTools, packTool) {
+			agentConfig.AllowedTools = append(agentConfig.AllowedTools, packTool)
+		}
+	}
 	// Remote debug agents always retain KB retrieval tools alongside their SSH tools when KB scope exists.
 	opsPolicy := opsinspect.ResolvePolicy(customAgent.Config.OpsMode, customAgent.Config.OpsPolicy)
-	if opsPolicy.EnableReadonlySSH && customAgent.Config.KBSelectionMode != "none" {
+	agentConfig.AllowSearchWithoutRerank = customAgent.Config.EffectiveAllowSearchWithoutRerank(opsPolicy.Enabled)
+	agentConfig.BoundaryStrategy = customAgent.Config.EffectiveBoundaryStrategy(opsPolicy.RelaxQAGuard)
+	hasSSHPack := slices.Contains(agentConfig.CapabilityPackIDs, types.CapabilityPackOpsReadonlySSH)
+	if (opsPolicy.EnableReadonlySSH || hasSSHPack) && customAgent.Config.KBSelectionMode != "none" {
 		for _, kbTool := range []string{tools.ToolSearchKnowledge, tools.ToolReadDocument, tools.ToolListDocuments} {
 			if !slices.Contains(agentConfig.AllowedTools, kbTool) {
 				agentConfig.AllowedTools = append(agentConfig.AllowedTools, kbTool)
@@ -634,10 +726,14 @@ func (s *sessionService) buildAgentConfig(
 	applyPerRequestSkillScope(ctx, agentConfig, customAgent.Config.SkillsSelectionMode, req.SkillNames)
 	applyPerRequestMCPScope(ctx, agentConfig, customAgent.Config.MCPServices, isSharedAgent, req.MCPServiceIDs)
 
-	// Use custom agent's system prompt if specified, substituting {{ops_context}} with live incident context.
+	// Use custom agent's system prompt via the unified prompt assembler (shared with quick-answer).
 	if systemPrompt, _ := s.cfg.ResolveCustomAgentPrompts(customAgent); systemPrompt != "" {
+		assembled := opsinspect.AssemblePrompt(opsinspect.PromptAssembleRequest{
+			BasePrompt:  systemPrompt,
+			TurnContext: opsinspect.TurnContextFromContext(ctx),
+		})
 		agentConfig.UseCustomSystemPrompt = true
-		agentConfig.SystemPrompt = opsinspect.ApplyPromptWithOpsContext(systemPrompt, opsinspect.TurnContextFromContext(ctx))
+		agentConfig.SystemPrompt = assembled.Prompt
 	}
 
 	logger.Infof(ctx, "Custom agent config applied: MaxIterations=%d, Temperature=%.2f, AllowedTools=%v, WebSearchEnabled=%v",

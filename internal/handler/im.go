@@ -61,15 +61,20 @@ func (h *IMHandler) CreateIMChannel(c *gin.Context) {
 	}
 
 	var req struct {
-		Platform        string     `json:"platform" binding:"required"`
-		Name            string     `json:"name"`
-		Mode            string     `json:"mode"`
-		OutputMode      string     `json:"output_mode"`
-		Locale          string     `json:"locale"`
-		SessionMode     string     `json:"session_mode"`
-		KnowledgeBaseID string     `json:"knowledge_base_id"`
-		Credentials     types.JSON `json:"credentials"`
-		Enabled         *bool      `json:"enabled"`
+		Platform             string     `json:"platform" binding:"required"`
+		Name                 string     `json:"name"`
+		Mode                 string     `json:"mode"`
+		OutputMode           string     `json:"output_mode"`
+		Locale               string     `json:"locale"`
+		SessionMode          string     `json:"session_mode"`
+		KnowledgeBaseID      string     `json:"knowledge_base_id"`
+		AllowDM              *bool      `json:"allow_dm"`
+		DMBlockedMessage     string     `json:"dm_blocked_message"`
+		AutoIngestFiles      *bool      `json:"auto_ingest_files"`
+		BlockedSlashCommands *[]string  `json:"blocked_slash_commands"`
+		BlockedCommandReply  string     `json:"blocked_command_reply"`
+		Credentials          types.JSON `json:"credentials"`
+		Enabled              *bool      `json:"enabled"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -90,17 +95,27 @@ func (h *IMHandler) CreateIMChannel(c *gin.Context) {
 		return
 	}
 
+	var blockedCmds *im.SlashCommandList
+	if req.BlockedSlashCommands != nil {
+		list := im.SlashCommandList(im.NormalizeSlashCommands(*req.BlockedSlashCommands))
+		blockedCmds = &list
+	}
 	channel := &im.IMChannel{
-		TenantID:    tenantID,
-		AgentID:     agentID,
-		Platform:    req.Platform,
-		Name:        req.Name,
-		Mode:        req.Mode,
-		OutputMode:  req.OutputMode,
-		Locale:      locale,
-		SessionMode: req.SessionMode,
-		Credentials: im.Credentials(req.Credentials),
-		Enabled:     true,
+		TenantID:             tenantID,
+		AgentID:              agentID,
+		Platform:             req.Platform,
+		Name:                 req.Name,
+		Mode:                 req.Mode,
+		OutputMode:           req.OutputMode,
+		Locale:               locale,
+		SessionMode:          req.SessionMode,
+		AllowDM:              req.AllowDM,
+		DMBlockedMessage:     strings.TrimSpace(req.DMBlockedMessage),
+		AutoIngestFiles:      req.AutoIngestFiles,
+		BlockedSlashCommands: blockedCmds,
+		BlockedCommandReply:  strings.TrimSpace(req.BlockedCommandReply),
+		Credentials:          im.Credentials(req.Credentials),
+		Enabled:              true,
 	}
 	// The route guard passes an agent it cannot find in this workspace; both
 	// the agent and the file-saving KB must belong to the channel's workspace.
@@ -226,15 +241,20 @@ func (h *IMHandler) UpdateIMChannel(c *gin.Context) {
 	}
 
 	var req struct {
-		Name            *string    `json:"name"`
-		Mode            *string    `json:"mode"`
-		OutputMode      *string    `json:"output_mode"`
-		Locale          *string    `json:"locale"`
-		SessionMode     *string    `json:"session_mode"`
-		KnowledgeBaseID *string    `json:"knowledge_base_id"`
-		Credentials     types.JSON `json:"credentials"`
-		Enabled         *bool      `json:"enabled"`
-		AgentID         *string    `json:"agent_id"`
+		Name                 *string    `json:"name"`
+		Mode                 *string    `json:"mode"`
+		OutputMode           *string    `json:"output_mode"`
+		Locale               *string    `json:"locale"`
+		SessionMode          *string    `json:"session_mode"`
+		KnowledgeBaseID      *string    `json:"knowledge_base_id"`
+		AllowDM              *bool      `json:"allow_dm"`
+		DMBlockedMessage     *string    `json:"dm_blocked_message"`
+		AutoIngestFiles      *bool      `json:"auto_ingest_files"`
+		BlockedSlashCommands *[]string  `json:"blocked_slash_commands"`
+		BlockedCommandReply  *string    `json:"blocked_command_reply"`
+		Credentials          types.JSON `json:"credentials"`
+		Enabled              *bool      `json:"enabled"`
+		AgentID              *string    `json:"agent_id"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -268,6 +288,24 @@ func (h *IMHandler) UpdateIMChannel(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "knowledge base not found"})
 			return
 		}
+	}
+	if req.AllowDM != nil {
+		v := *req.AllowDM
+		channel.AllowDM = &v
+	}
+	if req.DMBlockedMessage != nil {
+		channel.DMBlockedMessage = strings.TrimSpace(*req.DMBlockedMessage)
+	}
+	if req.AutoIngestFiles != nil {
+		v := *req.AutoIngestFiles
+		channel.AutoIngestFiles = &v
+	}
+	if req.BlockedSlashCommands != nil {
+		list := im.SlashCommandList(im.NormalizeSlashCommands(*req.BlockedSlashCommands))
+		channel.BlockedSlashCommands = &list
+	}
+	if req.BlockedCommandReply != nil {
+		channel.BlockedCommandReply = strings.TrimSpace(*req.BlockedCommandReply)
 	}
 	credentialsUpdated := false
 	if req.Credentials != nil {

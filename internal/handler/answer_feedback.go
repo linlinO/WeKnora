@@ -1,8 +1,11 @@
 package handler
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +16,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
+
+const auditActionFeedbackVerdictUpdated types.AuditAction = "answer_feedback.verdict_updated"
 
 // AnswerFeedbackHandler implements the simple end-user feedback loop:
 // users submit a rating, while tenant administrators review and optionally
@@ -131,8 +136,19 @@ func (h *AnswerFeedbackHandler) List(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "处理状态不合法"})
 		return
 	}
-	if source := c.Query("source"); source == "web" || source == "wecom" {
+	if source := strings.TrimSpace(c.Query("source")); source == "web" || source == "wecom" || source == types.AnswerFeedbackSourceOpsConflict || source == "admin_review" {
 		query = query.Where("source = ?", source)
+	}
+	if verdict := strings.TrimSpace(c.Query("verdict")); verdict != "" && verdict != "all" {
+		switch verdict {
+		case types.AnswerFeedbackVerdictAccurate, types.AnswerFeedbackVerdictInaccurate:
+			query = query.Where("review_verdict = ?", verdict)
+		case "pending":
+			query = query.Where("COALESCE(review_verdict, '') = ''")
+		default:
+			c.JSON(http.StatusBadRequest, gin.H{"message": "判定状态不合法"})
+			return
+		}
 	}
 	if rating := c.Query("rating"); rating != "" && rating != "all" {
 		if rating != types.AnswerFeedbackUseful && rating != types.AnswerFeedbackNotUseful {
@@ -237,6 +253,202 @@ type answerFeedbackReviewRequest struct {
 	KnowledgeBaseID  string   `json:"knowledge_base_id"`
 	SimilarQuestions []string `json:"similar_questions"`
 	Note             string   `json:"note"`
+	Verdict          string   `json:"verdict"`
+	VerdictNote      string   `json:"verdict_note"`
+}
+
+type answerFeedbackVerdictRequest struct {
+	Verdict     string `json:"verdict" binding:"required"`
+	VerdictNote string `json:"verdict_note"`
+}
+
+func normalizeAndValidateVerdict(verdict, note string) (string, string, error) {
+	v := strings.TrimSpace(verdict)
+	n := strings.TrimSpace(note)
+	if v != types.AnswerFeedbackVerdictAccurate && v != types.AnswerFeedbackVerdictInaccurate {
+		return "", "", errors.New("判定结果只能是 accurate 或 inaccurate")
+	}
+	if v == types.AnswerFeedbackVerdictInaccurate && n == "" {
+		return "", "", errors.New("判定为「上报不准确」时必须填写判定理由")
+	}
+	return v, n, nil
+}
+
+func (h *AnswerFeedbackHandler) applyVerdict(ctx context.Context, row *types.AnswerFeedback, actorUserID, verdict, note string) error {
+	v, n, err := normalizeAndValidateVerdict(verdict, note)
+	if err != nil {
+		return err
+	}
+	prevVerdict := row.ReviewVerdict
+	prevNote := row.VerdictNote
+	now := time.Now().UTC()
+	row.ReviewVerdict = v
+	row.VerdictNote = n
+	row.VerdictBy = actorUserID
+	row.VerdictAt = &now
+	row.UpdatedAt = now
+	if prevVerdict != "" && (prevVerdict != v || prevNote != n) {
+		h.writeVerdictAuditLog(ctx, row.TenantID, actorUserID, row.ID, prevVerdict, v, n)
+	} else if prevVerdict == "" {
+		h.writeVerdictAuditLog(ctx, row.TenantID, actorUserID, row.ID, "", v, n)
+	}
+	return nil
+}
+
+func (h *AnswerFeedbackHandler) writeVerdictAuditLog(
+	ctx context.Context,
+	tenantID uint64,
+	actorUserID, feedbackID, prevVerdict, newVerdict, note string,
+) {
+	if h == nil || h.db == nil {
+		return
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"feedback_id":      feedbackID,
+		"previous_verdict": prevVerdict,
+		"verdict":          newVerdict,
+		"verdict_note":     note,
+	})
+	row := types.AuditLog{
+		TenantID:    tenantID,
+		ActorUserID: actorUserID,
+		Action:      auditActionFeedbackVerdictUpdated,
+		ScopeType:   "answer_feedback",
+		ScopeID:     feedbackID,
+		TargetType:  "answer_feedback",
+		TargetID:    feedbackID,
+		Outcome:     types.AuditOutcomeSuccess,
+		Details:     types.JSON(raw),
+		CreatedAt:   time.Now().UTC(),
+	}
+	_ = h.db.WithContext(ctx).Create(&row).Error
+}
+
+// SetVerdict records or updates an administrator's accuracy verdict for a feedback row (§3.8).
+func (h *AnswerFeedbackHandler) SetVerdict(c *gin.Context) {
+	ctx := c.Request.Context()
+	caller := types.CallerFromContext(ctx)
+	feedbackID := strings.TrimSpace(c.Param("id"))
+	if feedbackID == "" {
+		feedbackID = strings.TrimSpace(c.Param("session_id"))
+	}
+	var req answerFeedbackVerdictRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "判定参数不合法"})
+		return
+	}
+	var row types.AnswerFeedback
+	if err := h.db.WithContext(ctx).Where("id = ? AND tenant_id = ?", feedbackID, caller.TenantID).First(&row).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"message": "反馈记录不存在"})
+		return
+	}
+	if err := h.applyVerdict(ctx, &row, caller.UserID, req.Verdict, req.VerdictNote); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	if err := h.db.WithContext(ctx).Save(&row).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": "保存判定结果失败"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": row})
+}
+
+// OpsConflictConfigStats aggregates accuracy metrics for one config_sha256 version.
+type OpsConflictConfigStats struct {
+	ConfigSHA256 string  `json:"config_sha256"`
+	Total        int64   `json:"total"`
+	Accurate     int64   `json:"accurate"`
+	Inaccurate   int64   `json:"inaccurate"`
+	Pending      int64   `json:"pending"`
+	Accuracy     float64 `json:"accuracy"`
+}
+
+// OpsConflictStatsResponse summarizes conflict reporting accuracy overall and grouped by config_sha256.
+type OpsConflictStatsResponse struct {
+	Total      int64                    `json:"total"`
+	Accurate   int64                    `json:"accurate"`
+	Inaccurate int64                    `json:"inaccurate"`
+	Pending    int64                    `json:"pending"`
+	Accuracy   float64                  `json:"accuracy"`
+	ByConfig   []OpsConflictConfigStats `json:"by_config"`
+}
+
+// OpsConflictStats returns conflict-report accuracy statistics for ops_conflict feedback (§3.8).
+func (h *AnswerFeedbackHandler) OpsConflictStats(c *gin.Context) {
+	ctx := c.Request.Context()
+	caller := types.CallerFromContext(ctx)
+	query := h.db.WithContext(ctx).Model(&types.AnswerFeedback{}).
+		Where("tenant_id = ? AND source = ?", caller.TenantID, types.AnswerFeedbackSourceOpsConflict)
+
+	if agentID := strings.TrimSpace(c.Query("agent_id")); agentID != "" {
+		query = query.Where("agent_id = ?", agentID)
+	}
+	for _, param := range []string{"from", "to"} {
+		if value := strings.TrimSpace(c.Query(param)); value != "" {
+			date, err := time.Parse(time.RFC3339, value)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"message": "时间格式不合法"})
+				return
+			}
+			if param == "from" {
+				query = query.Where("created_at >= ?", date)
+			} else {
+				query = query.Where("created_at < ?", date)
+			}
+		}
+	}
+
+	var rows []struct {
+		ConfigSHA256  string
+		ReviewVerdict string
+		Count         int64
+	}
+	if err := query.Select("COALESCE(config_sha256, '') AS config_sha256, COALESCE(review_verdict, '') AS review_verdict, COUNT(*) AS count").
+		Group("COALESCE(config_sha256, ''), COALESCE(review_verdict, '')").
+		Scan(&rows).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": "统计冲突上报准确率失败"})
+		return
+	}
+
+	resp := OpsConflictStatsResponse{ByConfig: []OpsConflictConfigStats{}}
+	byCfg := make(map[string]*OpsConflictConfigStats)
+	for _, r := range rows {
+		bucket, ok := byCfg[r.ConfigSHA256]
+		if !ok {
+			bucket = &OpsConflictConfigStats{ConfigSHA256: r.ConfigSHA256}
+			byCfg[r.ConfigSHA256] = bucket
+		}
+		bucket.Total += r.Count
+		resp.Total += r.Count
+		switch r.ReviewVerdict {
+		case types.AnswerFeedbackVerdictAccurate:
+			bucket.Accurate += r.Count
+			resp.Accurate += r.Count
+		case types.AnswerFeedbackVerdictInaccurate:
+			bucket.Inaccurate += r.Count
+			resp.Inaccurate += r.Count
+		default:
+			bucket.Pending += r.Count
+			resp.Pending += r.Count
+		}
+	}
+	if judged := resp.Accurate + resp.Inaccurate; judged > 0 {
+		resp.Accuracy = float64(resp.Accurate) / float64(judged)
+	}
+	for _, b := range byCfg {
+		if judged := b.Accurate + b.Inaccurate; judged > 0 {
+			b.Accuracy = float64(b.Accurate) / float64(judged)
+		}
+		resp.ByConfig = append(resp.ByConfig, *b)
+	}
+	sort.Slice(resp.ByConfig, func(i, j int) bool {
+		if resp.ByConfig[i].Total != resp.ByConfig[j].Total {
+			return resp.ByConfig[i].Total > resp.ByConfig[j].Total
+		}
+		return resp.ByConfig[i].ConfigSHA256 < resp.ByConfig[j].ConfigSHA256
+	})
+
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": resp})
 }
 
 // Review triages feedback. Publishing must use the versioned, tested proposal.
@@ -258,9 +470,19 @@ func (h *AnswerFeedbackHandler) Review(c *gin.Context) {
 		c.JSON(http.StatusConflict, gin.H{"message": "反馈已处理或已撤回，请刷新后重试"})
 		return
 	}
+	if strings.TrimSpace(req.Verdict) != "" {
+		if err := h.applyVerdict(ctx, &row, caller.UserID, req.Verdict, req.VerdictNote); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+			return
+		}
+	}
 	if action == "ignore" || action == "acknowledge" || action == "correct" {
 		if action == "acknowledge" && row.Rating != types.AnswerFeedbackUseful {
 			c.JSON(http.StatusBadRequest, gin.H{"message": "仅有用反馈可标记已阅"})
+			return
+		}
+		if row.Source == types.AnswerFeedbackSourceOpsConflict && strings.TrimSpace(row.ReviewVerdict) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "运维排查冲突反馈在处理关闭前必须先判定上报是否准确"})
 			return
 		}
 		row.Status = map[string]string{"ignore": types.AnswerFeedbackIgnored, "acknowledge": types.AnswerFeedbackReviewed, "correct": types.AnswerFeedbackCorrecting}[action]

@@ -6,9 +6,26 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Tencent/WeKnora/internal/agent/policy"
 	"github.com/Tencent/WeKnora/internal/opsinspect"
 	"github.com/Tencent/WeKnora/internal/types"
 )
+
+// OpsToolRisk returns the declared policy.Risk for built-in ops_inspect tools.
+// All three ops tools are RiskProbe:
+//   - ops_preflight_triage and ops_readonly_ssh connect to external hosts in strict read-only mode (sshguard enforced).
+//   - ops_report_kb_conflict (D5) ONLY inserts a pending review item into answer_feedback (and local kb_conflicts.jsonl);
+//     it NEVER modifies knowledges or chunks. Knowledge mutations require admin draft -> regression -> publish in the
+//     Knowledge Evolution workbench. Because IM channels have no interactive tool-approval UI, RiskProbe keeps all three
+//     offered and callable without approval under AccessLevel=read_only while blocking MCP/Wiki write tools.
+func OpsToolRisk(name string) (policy.Risk, bool) {
+	switch name {
+	case ToolOpsPreflightTriage, ToolOpsReadonlySSH, ToolOpsReportKBConflict:
+		return policy.RiskProbe, true
+	default:
+		return "", false
+	}
+}
 
 var opsPreflightTriageTool = BaseTool{
 	name: ToolOpsPreflightTriage,
@@ -33,6 +50,9 @@ type OpsPreflightTriageTool struct {
 func NewOpsPreflightTriageTool(svc *opsinspect.Service) *OpsPreflightTriageTool {
 	return &OpsPreflightTriageTool{BaseTool: opsPreflightTriageTool, svc: svc}
 }
+
+// Risk declares policy.RiskProbe (external read-only inspection, no data mutation).
+func (t *OpsPreflightTriageTool) Risk() policy.Risk { return policy.RiskProbe }
 
 func (t *OpsPreflightTriageTool) Execute(ctx context.Context, _ json.RawMessage) (*types.ToolResult, error) {
 	if t.svc == nil {
@@ -109,6 +129,9 @@ type OpsReadonlySSHTool struct {
 func NewOpsReadonlySSHTool(svc *opsinspect.Service) *OpsReadonlySSHTool {
 	return &OpsReadonlySSHTool{BaseTool: opsReadonlySSHTool, svc: svc}
 }
+
+// Risk declares policy.RiskProbe (external read-only SSH enforced by Go-level sshguard).
+func (t *OpsReadonlySSHTool) Risk() policy.Risk { return policy.RiskProbe }
 
 func (t *OpsReadonlySSHTool) Execute(ctx context.Context, args json.RawMessage) (*types.ToolResult, error) {
 	if t.svc == nil {
@@ -193,10 +216,6 @@ var opsReportKBConflictTool = BaseTool{
       "type": "string",
       "description": "Recommended update to make the knowledge base accurate."
     },
-    "knowledge_base_id": {
-      "type": "string",
-      "description": "Optional KB ID where the conflicting document resides."
-    },
     "source_knowledge_ids": {
       "type": "array",
       "items": {"type": "string"},
@@ -212,14 +231,26 @@ var opsReportKBConflictTool = BaseTool{
 }
 
 // OpsReportKBConflictTool submits live-vs-KB discrepancies into answer_feedback + local kb_conflicts.jsonl.
+// Target KB is pinned to the agent's single bound KB (D2 / §3.9) and cannot be overridden by model arguments.
 type OpsReportKBConflictTool struct {
 	BaseTool
-	svc *opsinspect.Service
+	svc        *opsinspect.Service
+	targetKBID string
 }
 
-func NewOpsReportKBConflictTool(svc *opsinspect.Service) *OpsReportKBConflictTool {
-	return &OpsReportKBConflictTool{BaseTool: opsReportKBConflictTool, svc: svc}
+func NewOpsReportKBConflictTool(svc *opsinspect.Service, targetKBID ...string) *OpsReportKBConflictTool {
+	kb := ""
+	if len(targetKBID) > 0 {
+		kb = strings.TrimSpace(targetKBID[0])
+	}
+	return &OpsReportKBConflictTool{BaseTool: opsReportKBConflictTool, svc: svc, targetKBID: kb}
 }
+
+// Risk declares policy.RiskProbe (D5): conflict reporting ONLY creates a pending
+// answer_feedback review item and NEVER mutates knowledge base documents or chunks.
+// Keeping it at RiskProbe lets remote_debug agents run with AccessLevel=read_only
+// (blocking MCP/Wiki write tools) while still reporting KB conflicts in IM without approval prompts.
+func (t *OpsReportKBConflictTool) Risk() policy.Risk { return policy.RiskProbe }
 
 func (t *OpsReportKBConflictTool) Execute(ctx context.Context, args json.RawMessage) (*types.ToolResult, error) {
 	if t.svc == nil {
@@ -229,16 +260,23 @@ func (t *OpsReportKBConflictTool) Execute(ctx context.Context, args json.RawMess
 	if err := json.Unmarshal(args, &in); err != nil {
 		return &types.ToolResult{Success: false, Error: fmt.Sprintf("invalid args: %v", err)}, nil
 	}
+	// D2 (§3.9): ignore any model-supplied knowledge_base_id; target KB is fixed to the agent's single KB.
+	in.KnowledgeBaseID = ""
 	tc := opsinspect.TurnContextFromContext(ctx)
 	if tc == nil {
 		tenantID, _ := types.TenantIDFromContext(ctx)
 		sessionID, _ := types.SessionIDFromContext(ctx)
 		tc = &opsinspect.TurnContext{
-			TenantID:  tenantID,
-			SessionID: sessionID,
-			UserID:    types.SessionOwnerIDFromContext(ctx),
-			OpsMode:   opsinspect.OpsModeRemoteDebug,
+			TenantID:        tenantID,
+			SessionID:       sessionID,
+			UserID:          types.SessionOwnerIDFromContext(ctx),
+			OpsMode:         opsinspect.OpsModeRemoteDebug,
+			KnowledgeBaseID: t.targetKBID,
 		}
+	} else if t.targetKBID != "" {
+		tcCopy := *tc
+		tcCopy.KnowledgeBaseID = t.targetKBID
+		tc = &tcCopy
 	}
 	fbID, err := t.svc.ReportKBConflict(ctx, tc, in)
 	if err != nil {
