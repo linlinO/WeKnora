@@ -14,6 +14,7 @@
         <label class="question-filter">用户问题<t-input v-model="draft.keyword" placeholder="搜索问题关键词" clearable aria-label="用户问题关键词" /></label>
         <label>反馈类型<t-select v-model="draft.rating" aria-label="反馈类型"><t-option value="all" label="全部评价" /><t-option value="not_useful" label="无用" /><t-option value="useful" label="有用" /></t-select></label>
         <label>来源<t-select v-model="draft.source" aria-label="来源"><t-option value="" label="全部来源" /><t-option value="web" label="Web" /><t-option value="wecom" label="企业微信" /><t-option value="ops_conflict" label="运维排查冲突" /></t-select></label>
+        <label>上报判定<t-select v-model="draft.verdict" aria-label="上报判定"><t-option value="" label="全部判定" /><t-option value="pending" label="待判定" /><t-option value="accurate" label="上报准确" /><t-option value="inaccurate" label="上报不准确" /></t-select></label>
         <label class="reporter-filter">反馈人<t-input v-model="draft.reporter" placeholder="姓名或 ID" clearable aria-label="反馈人" /></label>
         <label class="date-filter">反馈时间<t-date-range-picker v-model="dateRange" :placeholder="['开始日期', '结束日期']" clearable format="YYYY-MM-DD" value-type="YYYY-MM-DD" :presets="datePresets" :popup-props="{ attach: 'body' }" /></label>
         <div class="filter-actions"><t-button type="submit">查询</t-button><t-button variant="outline" @click="resetFilters">重置</t-button></div>
@@ -27,6 +28,12 @@
         <template #rating="{ row }"><t-tag :theme="row.rating === 'useful' ? 'success' : 'warning'" variant="light">{{ row.source === 'admin_review' ? '主动审核' : row.rating === 'useful' ? '有用' : row.rating === 'not_useful' ? '无用' : '已撤回' }}</t-tag></template>
         <template #question="{ row }">{{ row.question }}</template>
         <template #source="{ row }">{{ row.source === 'admin_review' ? '管理员审核' : row.source === 'ops_conflict' ? '运维排查冲突' : row.source === 'wecom' ? '企业微信' : 'Web' }}</template>
+        <template #verdict="{ row }">
+          <t-tag v-if="row.review_verdict === 'accurate'" theme="success" variant="light">上报准确</t-tag>
+          <t-tag v-else-if="row.review_verdict === 'inaccurate'" theme="danger" variant="light">上报不准确</t-tag>
+          <t-tag v-else-if="row.source === 'ops_conflict'" theme="warning" variant="light">待判定</t-tag>
+          <span v-else class="muted">-</span>
+        </template>
         <template #status="{ row }"><t-tag variant="light">{{ feedbackStatuses.find(item => item.value === row.status)?.label || row.status }}</t-tag></template>
         <template #operation="{ row }"><t-button variant="text" theme="primary" size="small" @click="openDetail(row.id)">{{ ['pending', 'correcting'].includes(row.status) ? '处理' : '查看' }}</t-button></template>
         <template #empty><t-empty description="当前筛选条件下暂无反馈" /></template>
@@ -50,7 +57,8 @@ const dateRange = ref<string[]>([applied.start, applied.end].filter(Boolean))
 const rows = ref<AnswerFeedback[]>([]), counts = ref<Record<string, number>>({}), total = ref(0), loading = ref(false), error = ref('')
 const pageElement = ref<HTMLElement>(), filterElement = ref<HTMLElement>(), tableElement = ref<HTMLElement>()
 const columns = [{ colKey: 'question', title: '用户问题', minWidth: 260 }, { colKey: 'rating', title: '评价', width: 85 },
-  { colKey: 'reporter', title: '反馈人', width: 120 }, { colKey: 'source', title: '来源', width: 100 },
+  { colKey: 'reporter', title: '反馈人', width: 120 }, { colKey: 'source', title: '来源', width: 110 },
+  { colKey: 'verdict', title: '上报判定', width: 100 },
   { colKey: 'created_at', title: '反馈时间', width: 170 }, { colKey: 'status', title: '处理状态', width: 100 }, { colKey: 'operation', title: '操作', width: 96 }]
   .map(column => ({ ...column, ellipsisTitle: tableTooltip, ...(column.colKey === 'operation'
     ? { align: 'center' as const, className: 'table-operation' }

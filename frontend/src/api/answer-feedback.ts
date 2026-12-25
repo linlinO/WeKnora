@@ -1,13 +1,14 @@
-import { get, post } from '@/utils/request'
+import { get, post, put } from '@/utils/request'
 
 export interface AnswerFeedback {
   id: string
   rating: 'useful' | 'not_useful' | ''
   status: 'pending' | 'correcting' | 'reviewed' | 'resolved' | 'ignored' | 'withdrawn'
-  source: 'web' | 'wecom' | 'admin_review'
+  source: 'web' | 'wecom' | 'admin_review' | 'ops_conflict'
   user_id: string
   user_name?: string
   channel_id?: string
+  agent_id?: string
   question: string
   answer: string
   reason?: string
@@ -16,6 +17,29 @@ export interface AnswerFeedback {
   created_at: string
   review_note?: string
   reviewer_id?: string
+  review_verdict?: '' | 'accurate' | 'inaccurate'
+  verdict_note?: string
+  verdict_by?: string
+  verdict_at?: string
+  config_sha256?: string
+}
+
+export interface OpsConflictConfigStats {
+  config_sha256: string
+  total: number
+  accurate: number
+  inaccurate: number
+  pending: number
+  accuracy: number
+}
+
+export interface OpsConflictStats {
+  total: number
+  accurate: number
+  inaccurate: number
+  pending: number
+  accuracy: number
+  by_config: OpsConflictConfigStats[]
 }
 
 export function listAnswerFeedback(filters: Record<string, string | number> = {}) {
@@ -55,9 +79,30 @@ export function reviewAnswerFeedback(
     knowledge_base_id?: string
     similar_questions?: string[]
     note?: string
+    verdict?: 'accurate' | 'inaccurate'
+    verdict_note?: string
   },
 ) {
   return post(`/api/v1/admin/answer-feedback/${id}/review`, payload) as Promise<{ success: boolean; data: AnswerFeedback }>
+}
+
+export function setAnswerFeedbackVerdict(
+  id: string,
+  payload: {
+    verdict: 'accurate' | 'inaccurate'
+    verdict_note?: string
+  },
+) {
+  return put(`/api/v1/answer-feedback/${encodeURIComponent(id)}/verdict`, payload) as Promise<{ success: boolean; data: AnswerFeedback }>
+}
+
+export function getOpsConflictStats(params: { agent_id?: string; from?: string; to?: string } = {}) {
+  const qs = new URLSearchParams()
+  if (params.agent_id) qs.set('agent_id', params.agent_id)
+  if (params.from) qs.set('from', params.from)
+  if (params.to) qs.set('to', params.to)
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return get(`/api/v1/answer-feedback/ops-conflict/stats${suffix}`) as Promise<{ success: boolean; data: OpsConflictStats }>
 }
 
 export interface KnowledgeEvolutionProposal {

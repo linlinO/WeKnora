@@ -6,8 +6,13 @@
     </header>
     <t-alert v-if="error" theme="error" :message="error" />
     <t-loading :loading="detailLoading" class="detail-loading"><template v-if="selected">
-          <div class="detail-meta"><t-tag :theme="selected.rating === 'useful' ? 'success' : 'warning'" variant="light">{{ selected.source === 'admin_review' ? '主动审核' : ratingLabel(selected.rating) }}</t-tag>
-            <t-tag variant="light">{{ statusLabel(selected.status) }}</t-tag><span>{{ selected.source === 'admin_review' ? '管理员审核' : selected.source === 'wecom' ? '企业微信' : 'Web' }} · {{ formatTime(selected.created_at) }}</span></div>
+          <div class="detail-meta"><t-tag :theme="selected.rating === 'useful' ? 'success' : 'warning'" variant="light">{{ selected.source === 'admin_review' ? '主动审核' : selected.source === 'ops_conflict' ? '知识冲突上报' : ratingLabel(selected.rating) }}</t-tag>
+            <t-tag variant="light">{{ statusLabel(selected.status) }}</t-tag>
+            <t-tag v-if="selected.review_verdict === 'accurate'" theme="success" variant="light">上报准确</t-tag>
+            <t-tag v-else-if="selected.review_verdict === 'inaccurate'" theme="danger" variant="light">上报不准确</t-tag>
+            <t-tag v-else-if="selected.source === 'ops_conflict'" theme="warning" variant="light">待判定准确性</t-tag>
+            <span>{{ selected.source === 'admin_review' ? '管理员审核' : selected.source === 'ops_conflict' ? '运维排查冲突' : selected.source === 'wecom' ? '企业微信' : 'Web' }} · {{ formatTime(selected.created_at) }}</span>
+            <span v-if="selected.config_sha256" class="muted" :title="selected.config_sha256">配置版本：{{ selected.config_sha256.slice(0, 12) }}</span></div>
           <div class="reporter-row">反馈人：<strong>{{ selected.user_name || '未备注姓名' }}</strong>
             <t-button v-if="selected.source === 'wecom'" variant="text" size="small" @click="editReporter">备注姓名</t-button><span class="muted">{{ selected.user_id.replace(/^wecom:/, '') }}</span></div>
           <div v-if="reporterOpen" class="inline-form"><t-input v-model="reporterName" placeholder="姓名" :maxlength="100" /><t-button :loading="busy" @click="saveReporter">保存姓名</t-button><t-button variant="text" @click="reporterOpen = false">取消</t-button></div>
@@ -16,7 +21,29 @@
           <details class="original-answer" open><summary>原回答</summary><div class="answer-markdown" v-html="originalHTML" /></details>
           <details v-if="references.length" class="original-answer"><summary>引用知识（{{ references.length }}）</summary>
             <section v-for="(item, index) in references" :key="index" class="reference-item"><strong>{{ item.knowledge_title || item.knowledge_id || '知识片段' }}</strong><p class="preserve">{{ item.content }}</p></section></details>
-          </div><div class="processing-column"><section v-if="selected.rating === 'useful' && !correctionEnabled && ['pending', 'reviewed'].includes(selected.status)" class="useful-panel">
+          </div><div class="processing-column">
+          <section v-if="selected.source === 'ops_conflict'" class="verdict-panel">
+            <h3>冲突上报准确性判定（考核留存）</h3>
+            <p class="muted">运维排查冲突在关闭（忽略 / 转入纠错 / 发布修订）前必须先判定本次上报是否准确；判定为「上报不准确」时需填写理由。</p>
+            <div class="verdict-controls">
+              <t-radio-group v-model="verdict" :disabled="busy">
+                <t-radio-button value="accurate">上报准确</t-radio-button>
+                <t-radio-button value="inaccurate">上报不准确</t-radio-button>
+              </t-radio-group>
+              <t-textarea v-model="verdictNote" :disabled="busy"
+                :placeholder="verdict === 'inaccurate' ? '必填：请说明机器人本次冲突上报不准确的具体原因' : '可选：补充审核判定说明'"
+                :autosize="{ minRows: 2, maxRows: 4 }" />
+              <div class="actions">
+                <t-button size="small" :loading="busy" :disabled="!verdict || (verdict === 'inaccurate' && !verdictNote.trim())" @click="saveVerdict">
+                  {{ selected.review_verdict ? '更新判定' : '保存判定' }}
+                </t-button>
+                <span v-if="selected.verdict_at" class="muted">
+                  上次判定：{{ selected.review_verdict === 'accurate' ? '上报准确' : '上报不准确' }} · {{ formatTime(selected.verdict_at) }}
+                </span>
+              </div>
+            </div>
+          </section>
+          <section v-if="selected.rating === 'useful' && !correctionEnabled && ['pending', 'reviewed'].includes(selected.status)" class="useful-panel">
             <h3>这是一条有用反馈</h3><p>可标记已阅；如审核后发现答案有误，可转入纠错，用户原始评价会保留。</p>
             <div class="actions"><t-button v-if="selected.status === 'pending'" :loading="busy" @click="review('acknowledge')">标记已阅</t-button>
               <t-button variant="outline" :disabled="busy" @click="review('correct')">转入纠错处理</t-button></div></section>
@@ -66,7 +93,7 @@ import { useUIStore } from '@/stores/ui'
 import FeedbackAnswerEditor from '@/components/FeedbackAnswerEditor.vue'
 import KnowledgeReplayPanel from '@/components/KnowledgeReplayPanel.vue'
 import { listKnowledgeBases } from '@/api/knowledge-base'
-import { getAnswerFeedback, reviewAnswerFeedback, setFeedbackReporterName, createEvolutionDraft,
+import { getAnswerFeedback, reviewAnswerFeedback, setAnswerFeedbackVerdict, setFeedbackReporterName, createEvolutionDraft,
   saveEvolutionDraft, publishEvolutionProposal, rollbackEvolutionProposal,
   type AnswerFeedback, type KnowledgeEvolutionProposal, type KnowledgeRegressionRun } from '@/api/answer-feedback'
 import { feedbackStatuses as statusOptions } from './feedbackListState'
@@ -78,6 +105,7 @@ const regression = ref<KnowledgeRegressionRun | null>(null)
 const references = ref<Array<{ knowledge_id?: string; knowledge_title?: string; content?: string }>>([])
 const knowledgeBases = ref<Array<{ id: string; name: string }>>([])
 const answer = ref(''), savedAnswer = ref(''), testedAnswer = ref(''), kbID = ref(''), title = ref('')
+const verdict = ref<'' | 'accurate' | 'inaccurate'>(''), verdictNote = ref('')
 const confirmConflict = ref(false), reporterOpen = ref(false), reporterName = ref(''), rollbackOpen = ref(false)
 const leaveOpen = ref(false), leaveElement = ref<HTMLElement>()
 let detailRequest = 0, leaveResolve: ((allowed: boolean) => void) | null = null
@@ -104,7 +132,9 @@ async function openDetail(id: string) {
     if (request !== detailRequest) return
     selected.value = data.data; proposal.value = data.proposal; regression.value = data.regression; references.value = data.references || []
     answer.value = data.proposal?.candidate_answer || ''; savedAnswer.value = answer.value; testedAnswer.value = data.regression ? answer.value : ''
-    kbID.value = data.proposal?.knowledge_base_id || data.data.knowledge_base_id || knowledgeBases.value.find(k => k.name === 'XBROTHER')?.id || ''
+    kbID.value = data.proposal?.knowledge_base_id || data.data.knowledge_base_id || ''
+    verdict.value = data.data.review_verdict || ''
+    verdictNote.value = data.data.verdict_note || ''
     title.value = ''; confirmConflict.value = false
   } catch (err: any) { MessagePlugin.error(err?.message || '读取详情失败'); error.value = err?.message || '读取详情失败' }
   finally { if (request === detailRequest) detailLoading.value = false }
@@ -146,8 +176,27 @@ async function saveDraft() {
     if (!result.data.regression_run_id) regression.value = null
     MessagePlugin.success('草稿已保存') })
 }
+async function saveVerdict() {
+  if (!selected.value || !verdict.value) { MessagePlugin.warning('请选择判定结果'); return }
+  if (verdict.value === 'inaccurate' && !verdictNote.value.trim()) {
+    MessagePlugin.warning('判定为「上报不准确」时必须填写判定理由')
+    return
+  }
+  await perform(async () => {
+    const result = await setAnswerFeedbackVerdict(selected.value!.id, {
+      verdict: verdict.value as 'accurate' | 'inaccurate',
+      verdict_note: verdictNote.value.trim(),
+    })
+    selected.value = { ...selected.value!, ...result.data }
+    MessagePlugin.success('已保存上报准确性判定')
+  })
+}
 async function publish() {
   if (!proposal.value || !testCurrent.value) return
+  if (selected.value?.source === 'ops_conflict' && !selected.value.review_verdict) {
+    MessagePlugin.warning('运维排查冲突反馈在发布修订前必须先保存准确性判定')
+    return
+  }
   await perform(async () => {
     const result = await publishEvolutionProposal(proposal.value!.id, { answer: answer.value.trim(), title: title.value.trim(), confirm_conflict: confirmConflict.value })
     proposal.value = result.data; savedAnswer.value = answer.value; selected.value!.status = 'resolved'; selected.value!.correction_knowledge_id = result.knowledge_id
@@ -156,8 +205,21 @@ async function publish() {
 }
 async function review(action: 'ignore' | 'acknowledge' | 'correct') {
   if (!selected.value || (action === 'ignore' && !(await canLeave()))) return
+  if (selected.value.source === 'ops_conflict' && !selected.value.review_verdict && !verdict.value) {
+    MessagePlugin.warning('运维排查冲突反馈在处理关闭前必须先判定上报是否准确')
+    return
+  }
+  if (selected.value.source === 'ops_conflict' && verdict.value === 'inaccurate' && !verdictNote.value.trim()) {
+    MessagePlugin.warning('判定为「上报不准确」时必须填写判定理由')
+    return
+  }
   await perform(async () => {
-    const result = await reviewAnswerFeedback(selected.value!.id, { action }); selected.value = { ...selected.value!, ...result.data }; savedAnswer.value = answer.value
+    const payload: Parameters<typeof reviewAnswerFeedback>[1] = { action }
+    if (selected.value!.source === 'ops_conflict' && verdict.value) {
+      payload.verdict = verdict.value
+      payload.verdict_note = verdictNote.value.trim()
+    }
+    const result = await reviewAnswerFeedback(selected.value!.id, payload); selected.value = { ...selected.value!, ...result.data }; savedAnswer.value = answer.value
     MessagePlugin.success(action === 'acknowledge' ? '已标记已阅' : action === 'correct' ? '已转入纠错，原始评价保持不变' : '已忽略')
   })
 }
@@ -206,6 +268,9 @@ onMounted(async () => { useUIStore().closeSettings(); await loadKBs(); await ope
 .answer-markdown :deep(th), .answer-markdown :deep(td) { border: 1px solid var(--td-component-border); padding: 6px; }
 .reference-item { border-top: 1px solid var(--td-component-border); padding-top: 12px; margin-top: 12px; }
 .useful-panel { padding: 18px; border-radius: 8px; background: var(--td-success-color-1); }
+.verdict-panel { padding: 16px; border-radius: 8px; border: 1px solid var(--td-component-border); background: var(--td-bg-color-secondarycontainer); margin-bottom: 16px; }
+.verdict-panel h3 { font-size: 15px; margin: 0 0 8px; }
+.verdict-controls { display: grid; gap: 10px; margin-top: 10px; }
 .correction-panel { display: grid; gap: 14px; }
 .review-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .review-fields label { display: grid; gap: 6px; }

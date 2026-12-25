@@ -11,7 +11,7 @@ test('the agent editor marks rerank required only for the built-in knowledge sea
   const declaration = source.match(/^const needsRerankModel = computed\(\(\) => \{[\s\S]*?^\}\);/m)?.[0]
   assert.ok(declaration)
 
-  const required = ({ allowedTools, ragEnabled, isAgent = true }) => runInNewContext(
+  const required = ({ allowedTools, ragEnabled, isAgent = true, allowSearchWithoutRerank = false }) => runInNewContext(
     `${declaration}\nneedsRerankModel`,
     {
       computed: evaluate => evaluate(),
@@ -21,6 +21,7 @@ test('the agent editor marks rerank required only for the built-in knowledge sea
       kbOptions: { value: [{ ragEnabled }] },
       allowedToolsToSave: () => allowedTools,
       agentRequiresRerankModel,
+      formData: { value: { config: { allow_search_without_rerank: allowSearchWithoutRerank } } },
     },
   )
 
@@ -28,6 +29,7 @@ test('the agent editor marks rerank required only for the built-in knowledge sea
   assert.equal(required({ allowedTools: ['wiki_search'], ragEnabled: true }), false)
   assert.equal(required({ allowedTools: null, ragEnabled: false }), true)
   assert.equal(required({ allowedTools: [], ragEnabled: true, isAgent: false }), true)
+  assert.equal(required({ allowedTools: null, ragEnabled: true, allowSearchWithoutRerank: true }), false)
 })
 
 test('editing an agent closes the editor after a successful save', () => {
@@ -280,4 +282,15 @@ test('switching MCP modes still clears lists only for all and none', async t => 
       assert.deepEqual(state.formData.value.config.mcp_services, ['service-b'])
     }
   }
+})
+
+test('Phase 3 platformization: removes hardcoded buildPresetOpsPolicy and exposes Profile/Pack/access_level controls', () => {
+  assert.doesNotMatch(source, /\bbuildPresetOpsPolicy\b/, 'hardcoded buildPresetOpsPolicy must be removed')
+  assert.match(source, /listCapabilityPacks/, 'capability packs must load dynamically from backend')
+  assert.match(source, /formData\.config\.model_profile_id/, 'ModelProfile selector must bind model_profile_id')
+  assert.match(source, /formData\.config\.retrieval_profile_id/, 'RetrievalProfile selector must bind retrieval_profile_id')
+  assert.match(source, /AgentProfileManagerModal/, 'Profile manager modal must be mounted')
+  // access_level must appear in both basic section and mcp section
+  const accessLevelMatches = source.match(/v-model="formData\.config\.access_level"/g) || []
+  assert.ok(accessLevelMatches.length >= 2, `expected access_level in basic + mcp sections, got ${accessLevelMatches.length}`)
 })

@@ -216,6 +216,22 @@
             <t-select v-model="formData.locale" :options="localeOptions" />
             <p class="form-desc">{{ $t('agentEditor.im.replyLanguageHint') }}</p>
           </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <label>允许私聊（DM）</label>
+              <p class="desc">关闭后仅允许在群聊中使用该渠道机器人，私聊消息将被直接拦截。</p>
+            </div>
+            <div class="setting-control">
+              <t-switch v-model="formData.allow_dm" size="small" />
+            </div>
+          </div>
+
+          <div v-if="!formData.allow_dm" class="form-item">
+            <label class="form-label">私聊拦截提示语（可选）</label>
+            <t-textarea v-model="formData.dm_blocked_message" :autosize="{ minRows: 2, maxRows: 4 }"
+              placeholder="留空则使用系统默认提示语" />
+          </div>
         </section>
 
         <section v-if="editingChannel && formData.mode === 'webhook'"
@@ -234,7 +250,7 @@
         </section>
       </div>
 
-      <!-- Step 3: File knowledge base -->
+      <!-- Step 3: File knowledge base & channel write controls -->
       <div v-else-if="wizardStep === 2" class="im-step-body">
         <section class="setting-drawer__section im-drawer__section">
           <h4 class="setting-drawer__section-title">{{ $t('agentEditor.im.sectionKnowledge') }}</h4>
@@ -245,6 +261,28 @@
               <t-option v-for="kb in knowledgeBases" :key="kb.id" :value="kb.id" :label="kb.name" />
             </t-select>
             <p class="form-desc">{{ $t('agentEditor.im.fileKnowledgeBaseHint') }}</p>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <label>允许 IM 文件自动入库</label>
+              <p class="desc">关闭后，用户在 IM 中发送的文件仅作本轮对话附件分析，不会自动写入渠道目标知识库。</p>
+            </div>
+            <div class="setting-control">
+              <t-switch v-model="formData.auto_ingest_files" size="small" />
+            </div>
+          </div>
+
+          <div class="form-item">
+            <label class="form-label">禁用的斜杠命令（每行或逗号分隔，如 /correct, /archive, /save）</label>
+            <t-input v-model="blockedSlashCommandsText" placeholder="例如：/correct, /archive, /save（留空表示不禁用）" />
+            <p class="form-desc">匹配这些斜杠命令的消息将在渠道入口被直接拦截，不会执行写入或路由到模型。</p>
+          </div>
+
+          <div v-if="blockedSlashCommandsText.trim()" class="form-item">
+            <label class="form-label">命令拦截提示语（可选）</label>
+            <t-textarea v-model="formData.blocked_command_reply" :autosize="{ minRows: 2, maxRows: 4 }"
+              placeholder="留空则使用默认提示语" />
           </div>
         </section>
       </div>
@@ -756,8 +794,23 @@ const formData = ref({
   locale: '' as IMLocale,
   session_mode: 'user' as 'user' | 'thread' | 'group',
   knowledge_base_id: '',
+  allow_dm: true,
+  dm_blocked_message: '',
+  auto_ingest_files: true,
+  blocked_slash_commands: [] as string[],
+  blocked_command_reply: '',
   credentials: defaultCredentials(),
 });
+
+const blockedSlashCommandsText = ref('');
+
+function parseBlockedSlashCommands(raw: string): string[] {
+  return raw
+    .split(/[\n,，\s]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+    .map((s) => (s.startsWith('/') ? s : `/${s}`));
+}
 
 const channelMenuOptions = (channel: IMChannel | IMChannelOverview) => ([
   {
@@ -819,7 +872,7 @@ watch(
         formData.value.credentials.post_to_main = false;
       }
     }
-    if (!platformSupportsThread(p)) {
+    if (!platformSupportsThread(p) && formData.value.session_mode === 'thread') {
       formData.value.session_mode = 'user';
     }
   },
@@ -1012,8 +1065,14 @@ async function editChannel(channel: IMChannel | IMChannelOverview) {
     locale: fullChannel.locale || '',
     session_mode: fullChannel.session_mode || 'user',
     knowledge_base_id: fullChannel.knowledge_base_id || '',
+    allow_dm: fullChannel.allow_dm ?? true,
+    dm_blocked_message: fullChannel.dm_blocked_message || '',
+    auto_ingest_files: fullChannel.auto_ingest_files ?? true,
+    blocked_slash_commands: fullChannel.blocked_slash_commands || [],
+    blocked_command_reply: fullChannel.blocked_command_reply || '',
     credentials: { ...fullChannel.credentials },
   };
+  blockedSlashCommandsText.value = (fullChannel.blocked_slash_commands || []).join(', ');
   normalizeYunzhijiaCredentials();
   showCreateDialog.value = true;
 }
@@ -1037,8 +1096,14 @@ function resetForm() {
     locale: '',
     session_mode: 'user',
     knowledge_base_id: '',
+    allow_dm: true,
+    dm_blocked_message: '',
+    auto_ingest_files: true,
+    blocked_slash_commands: [],
+    blocked_command_reply: '',
     credentials: defaultCredentials(),
   };
+  blockedSlashCommandsText.value = '';
 }
 
 async function handleSave() {
@@ -1059,6 +1124,7 @@ async function handleSave() {
       }
     }
 
+    const parsedBlockedCommands = parseBlockedSlashCommands(blockedSlashCommandsText.value);
     if (editingChannel.value) {
       await updateIMChannel(editingChannel.value.id, {
         name: resolvedChannelName(),
@@ -1067,6 +1133,11 @@ async function handleSave() {
         locale: formData.value.locale,
         session_mode: formData.value.session_mode,
         knowledge_base_id: normalizeOptionalString(formData.value.knowledge_base_id),
+        allow_dm: formData.value.allow_dm,
+        dm_blocked_message: formData.value.dm_blocked_message.trim(),
+        auto_ingest_files: formData.value.auto_ingest_files,
+        blocked_slash_commands: parsedBlockedCommands,
+        blocked_command_reply: formData.value.blocked_command_reply.trim(),
         credentials: formData.value.credentials,
         enabled: editingEnabled.value,
         ...(formData.value.target_agent_id ? { agent_id: formData.value.target_agent_id } : {}),
@@ -1086,6 +1157,11 @@ async function handleSave() {
         locale: formData.value.locale,
         session_mode: formData.value.session_mode,
         knowledge_base_id: normalizeOptionalString(formData.value.knowledge_base_id),
+        allow_dm: formData.value.allow_dm,
+        dm_blocked_message: formData.value.dm_blocked_message.trim(),
+        auto_ingest_files: formData.value.auto_ingest_files,
+        blocked_slash_commands: parsedBlockedCommands,
+        blocked_command_reply: formData.value.blocked_command_reply.trim(),
         credentials: formData.value.credentials,
       });
       MessagePlugin.success(t('common.createSuccess'));

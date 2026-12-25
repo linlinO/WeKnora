@@ -1,5 +1,6 @@
 import { get, post, put, del } from "../../utils/request";
 import type { AssistantAccessLevel } from "../assistant";
+import type { ContextGateSpec, ModelOverride, RetrievalOverride } from "../agent-profile";
 
 // 智能体配置
 // 智能推理下的智能体类型预设 ID
@@ -51,6 +52,12 @@ export interface OpsPolicy {
 export interface CustomAgentConfig {
   // ===== 基础设置 =====
   agent_mode?: 'quick-answer' | 'smart-reasoning';  // 运行模式：quick-answer=RAG模式, smart-reasoning=ReAct Agent模式
+  model_profile_id?: string;                        // 版本化模型配置集 ID（L2-A，Phase 3 Dual-Read）
+  retrieval_profile_id?: string;                    // 版本化检索配置集 ID（L2-B，Phase 3 Dual-Read）
+  capability_pack_ids?: string[];                   // 可复用能力包 ID 列表（L2-C，Phase 3）
+  model_override?: ModelOverride;                   // 实例级模型指针覆写
+  retrieval_override?: RetrievalOverride;           // 实例级检索指针覆写
+  context_gate_override?: ContextGateSpec;          // 实例级上下文门禁覆写
   ops_mode?: '' | 'qa_only' | 'remote_debug' | 'custom'; // 运维群排查模式预设
   ops_policy?: OpsPolicy;                           // 每个智能体可独立调整的门禁与能力策略（绝对安全底线由后端只读强制）
   // 智能推理模式下的类型预设，用于一键应用"系统提示词 + 工具 + KB 兼容性"组合
@@ -148,6 +155,8 @@ export interface CustomAgentConfig {
   vector_threshold?: number;        // 向量召回阈值
   rerank_top_k?: number;            // 重排TopK
   rerank_threshold?: number;        // 重排阈值
+  allow_search_without_rerank?: boolean; // 允许无 Rerank 模型时直接检索（通用能力）
+  boundary_strategy?: '' | 'strict_refuse' | 'helpful_clues' | 'open_fallback'; // 问答边界策略（通用能力）
 
   // ===== 高级设置（主要用于普通模式）=====
   enable_query_expansion?: boolean; // 是否启用查询扩展
@@ -377,6 +386,11 @@ export interface IMChannel {
   locale?: '' | 'zh-CN' | 'zh-TW' | 'en-US' | 'ko-KR' | 'ja-JP' | 'ru-RU';
   session_mode?: 'user' | 'thread' | 'group';
   knowledge_base_id?: string;
+  allow_dm?: boolean;
+  dm_blocked_message?: string;
+  auto_ingest_files?: boolean;
+  blocked_slash_commands?: string[];
+  blocked_command_reply?: string;
   credentials: Record<string, any>;
   created_at?: string;
   updated_at?: string;
@@ -399,7 +413,13 @@ export interface IMChannelOverview {
   mode: IMChannel['mode'];
   output_mode: IMChannel['output_mode'];
   locale?: IMChannel['locale'];
+  knowledge_base_id?: string;
   session_mode?: IMChannel['session_mode'];
+  allow_dm?: boolean;
+  dm_blocked_message?: string;
+  auto_ingest_files?: boolean;
+  blocked_slash_commands?: string[];
+  blocked_command_reply?: string;
   bot_identity: string;
   created_at: string;
   updated_at: string;
