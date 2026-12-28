@@ -16,9 +16,11 @@ import (
 
 // Compile-time checks.
 var (
-	_ im.Adapter        = (*WSAdapter)(nil)
-	_ im.StreamSender   = (*WSAdapter)(nil)
-	_ im.FileDownloader = (*WSAdapter)(nil)
+	_ im.Adapter             = (*WSAdapter)(nil)
+	_ im.StreamSender        = (*WSAdapter)(nil)
+	_ im.FileDownloader      = (*WSAdapter)(nil)
+	_ im.FileSender          = (*WSAdapter)(nil)
+	_ im.WelcomeConfigurable = (*WSAdapter)(nil)
 )
 
 // WSAdapter implements im.Adapter and im.StreamSender for WeCom in WebSocket
@@ -74,6 +76,16 @@ func (a *WSAdapter) SendStreamChunk(ctx context.Context, incoming *im.IncomingMe
 
 func (a *WSAdapter) EndStream(ctx context.Context, incoming *im.IncomingMessage, streamID string) error {
 	return a.client.EndStream(ctx, incoming, streamID)
+}
+
+// ── FileSender & WelcomeConfigurable implementations ──
+
+func (a *WSAdapter) SendFile(ctx context.Context, incoming *im.IncomingMessage, fileName string, data []byte) error {
+	return a.client.SendProactiveFile(ctx, targetChatIDForIncoming(incoming), incoming.ChatType, fileName, data)
+}
+
+func (a *WSAdapter) SetWelcomeProvider(fn func(ctx context.Context) string) {
+	a.client.SetWelcomeProvider(fn)
 }
 
 // ── FileDownloader implementation ──

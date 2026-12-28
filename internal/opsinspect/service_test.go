@@ -197,7 +197,7 @@ func TestServiceDMInterceptSharedContextManualSwitchAndConflict(t *testing.T) {
 		DefaultSSHUser:           "opsuser",
 		DefaultSSHPort:           2222,
 		AllowedCIDRs:             "192.168.20.0/24",
-		ExtraReadonlyCommands:    "monit:summary,status\nping",
+		ExtraReadonlyCommands:    "monit:summary,status\nethtool",
 		DisabledReadonlyCommands: "curl",
 		MaxSSHCallsSingle:        12,
 		MaxSSHCallsMulti:         20,

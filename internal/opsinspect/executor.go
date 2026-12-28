@@ -18,6 +18,8 @@ type TargetSpec struct {
 	DefaultPort      int
 	DeployMode       string
 	Modules          []string
+	DeviceOrPoint    string
+	ExtraNotes       []string
 	AllowedTargets   string
 	CommandPolicy    sshguard.CommandPolicy
 	MaxCalls         int
@@ -98,6 +100,8 @@ func (*LiveSSHExecutor) RunPreflight(ctx context.Context, target TargetSpec) (Pr
 		DefaultPort:      target.DefaultPort,
 		DeployMode:       target.DeployMode,
 		Modules:          target.Modules,
+		DeviceOrPoint:    target.DeviceOrPoint,
+		ExtraNotes:       target.ExtraNotes,
 		AllowedTargets:   target.AllowedTargets,
 		CommandPolicy:    target.CommandPolicy,
 		OnAudit:          target.OnAudit,

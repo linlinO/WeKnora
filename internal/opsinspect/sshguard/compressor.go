@@ -16,6 +16,7 @@ var (
 	noCompressCmds = map[string]bool{
 		"mysql": true, "redis-cli": true, "cat": true, "head": true, "ls": true,
 		"ps": true, "df": true, "free": true, "ss": true, "netstat": true, "stat": true, "file": true,
+		"tar": true, "unzip": true, "jq": true, "diff": true,
 	}
 )
 

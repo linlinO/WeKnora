@@ -129,7 +129,7 @@ func TestDynamicCommandPolicyAndHardDenylist(t *testing.T) {
 			"monit:summary,status,procmatch",
 			"gs_om:status",
 			"nginx:-t,-T,-v,-V",
-			"ping",
+			"ethtool",
 		}, "\n"),
 		DisabledCommands: "curl, mysql",
 	}
@@ -140,7 +140,7 @@ func TestDynamicCommandPolicyAndHardDenylist(t *testing.T) {
 		"monit status | head -n 30",
 		"gs_om -t status",
 		"nginx -t",
-		"ping -c 2 192.168.20.1",
+		"ethtool eth0",
 		"ps -ef | grep monit",
 	}
 	for _, cmd := range allowed {
@@ -174,6 +174,9 @@ func TestDynamicCommandPolicyAndHardDenylist(t *testing.T) {
 		{ExtraRules: "monit:summary,restart"},
 		{ExtraRules: "docker"},
 		{ExtraRules: "sed"},
+		{ExtraRules: "tar"},
+		{ExtraRules: "ping"},
+		{ExtraRules: "timeout"},
 		{ExtraRules: "monit:"},
 	}
 	for _, bp := range badPolicies {
@@ -186,5 +189,62 @@ func TestDynamicCommandPolicyAndHardDenylist(t *testing.T) {
 	meta := BuiltinWhitelistMetadata()
 	if len(meta.Categories) < 4 || len(meta.Presets) == 0 || len(meta.ForbiddenCommands) == 0 {
 		t.Fatalf("unexpected BuiltinWhitelistMetadata: %+v", meta)
+	}
+}
+
+func TestExtendedReadOnlyArchiveAndDiagGuards(t *testing.T) {
+	allowed := []string{
+		"tar -ztvf /opt/backup/logs.tar.gz",
+		"tar ztvf /opt/backup/logs.tar.gz",
+		"tar -xOf /opt/backup/logs.tar.gz app.log | tail -n 50",
+		"tar --extract --to-stdout -f /opt/backup/logs.tar.gz app.log",
+		"unzip -l /opt/backup/logs.zip",
+		"unzip -p /opt/backup/logs.zip error.log | grep FATAL",
+		"gzip -l /opt/log/app.log.gz",
+		"gzip -t /opt/log/app.log.gz",
+		"gzip -dc /opt/log/app.log.gz | tail -n 20",
+		"xzcat /opt/log/app.log.xz | head -n 20",
+		"bzcat /opt/log/app.log.bz2 | head -n 20",
+		"jq '.error' /opt/log/events.json",
+		"diff -u /opt/conf/a.conf /opt/conf/b.conf",
+		"ping -c 4 192.168.20.1",
+		"ping -c2 192.168.20.1",
+		"timeout 10 ping -c 2 192.168.20.1",
+		"timeout 30s zgrep FATAL /opt/log/xanole-*.log.gz",
+	}
+	for _, cmd := range allowed {
+		if _, err := ValidateReadOnlyCommand(cmd); err != nil {
+			t.Errorf("expected allowed %q, got error: %v", cmd, err)
+		}
+	}
+
+	blocked := []string{
+		"tar -czf /tmp/out.tar.gz /opt/log",
+		"tar czf /tmp/out.tar.gz /opt/log",
+		"tar -xf /opt/backup/logs.tar.gz",
+		"tar -xOf /opt/backup/logs.tar.gz --to-command=sh",
+		"tar -tf /opt/backup/logs.tar.gz --remove-files",
+		"tar -tf /opt/backup/logs.tar.gz --checkpoint-action=exec=id",
+		"tar",
+		"unzip /opt/backup/logs.zip",
+		"unzip -l /opt/backup/logs.zip -d /tmp/out",
+		"unzip",
+		"gzip /opt/log/app.log",
+		"gzip -d /opt/log/app.log.gz",
+		"ping 192.168.20.1",
+		"ping -c 21 192.168.20.1",
+		"ping -c 0 192.168.20.1",
+		"ping -f -c 2 192.168.20.1",
+		"timeout 10 timeout 5 ps -ef",
+		"timeout 301 ps -ef",
+		"timeout 0 ps -ef",
+		"timeout 10 rm -rf /tmp/x",
+		"timeout 10 tar -xf /opt/backup/logs.tar.gz",
+		"timeout 10",
+	}
+	for _, cmd := range blocked {
+		if _, err := ValidateReadOnlyCommand(cmd); err == nil {
+			t.Errorf("expected blocked %q, but it was allowed", cmd)
+		}
 	}
 }

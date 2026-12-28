@@ -296,6 +296,7 @@ type inflightEntry struct {
 	cancel             context.CancelFunc
 	sessionID          string // set after assistant message is created
 	assistantMessageID string // set after assistant message is created
+	steerSink          *imSteerSink
 }
 
 // Service orchestrates IM message handling:
@@ -932,6 +933,7 @@ func NewService(
 	registry.Register(newInfoCommand(kbService))
 	registry.Register(newSearchCommand(sessionService, kbService))
 	registry.Register(newStopCommand())
+	registry.Register(newHintCommand())
 	registry.Register(newClearCommand())
 	registry.Register(newCorrectCommand("correct", knowledgeService, kbService))
 	registry.Register(newCorrectCommand("纠错", knowledgeService, kbService))
@@ -1225,6 +1227,12 @@ func (s *Service) startChannelInternal(channel *IMChannel, factory AdapterFactor
 	if err != nil {
 		s.releaseWSLeader(channel.ID) // release lock on failure
 		return fmt.Errorf("create adapter: %w", err)
+	}
+	if wc, ok := adapter.(WelcomeConfigurable); ok {
+		chID := channel.ID
+		wc.SetWelcomeProvider(func(wCtx context.Context) string {
+			return s.resolveChannelWelcomeMessage(wCtx, chID)
+		})
 	}
 
 	// Start leader renewal goroutine for WebSocket / long-poll channels.
@@ -2049,10 +2057,15 @@ func (s *Service) executeQARequest(req *qaRequest) {
 	ctx := req.ctx
 	defer req.cancel()
 
-	// Track in-flight request so /stop can cancel it.
+	// Track in-flight request so /stop and /hint can target it.
 	entry := &inflightEntry{cancel: req.cancel}
 	s.inflight.Store(req.userKey, entry)
 	defer s.inflight.Delete(req.userKey)
+	if req.channel != nil && req.channel.SessionMode == string(SessionModeGroup) && req.msg != nil && req.msg.ChatType == ChatTypeGroup && strings.TrimSpace(req.msg.ChatID) != "" {
+		gKey := makeGroupInflightKey(req.channelID, req.msg.ChatID)
+		s.inflight.Store(gKey, entry)
+		defer s.inflight.Delete(gKey)
+	}
 
 	// Check if a pre-execution /stop was issued while this request was queued.
 	if s.checkAndClearStopMarker(ctx, req.userKey) {
@@ -2180,6 +2193,9 @@ func (s *Service) handleMessageFullOutput(
 	outCtx := imOutboundContext(ctx)
 	finalContent := formatIMOutboundAnswerOrFallback(outCtx, answer,
 		s.newOutboundFileServiceResolver(tenant, customAgent, kbIDs))
+	if qaErr == nil {
+		finalContent = s.formatOpsWeComFinalDisplay(outCtx, msg, answer, finalContent)
+	}
 
 	finalizeErr := streamer.FinalizeStream(outCtx, msg, streamID, finalContent)
 	if finalizeErr != nil {
@@ -2301,6 +2317,12 @@ func (s *Service) handleCommand(
 
 		if !localStopped && sessionID == "" {
 			logger.Infof(ctx, "[IM] Set cross-instance stop marker (no inflight found): key=%s", inflightKey)
+		}
+	case ActionHint:
+		if s.enqueueHintForCommand(ctx, channel, msg, result.HintText) {
+			result.Content = fmt.Sprintf("💡 已收到引导线索（**不中断当前任务**，将在下一轮推理前热注入）：\n> %s", result.HintText)
+		} else {
+			result.Content = "当前没有正在运行中的排查或问答任务；如需补充信息，请直接发消息提问。"
 		}
 	}
 
@@ -2927,15 +2949,26 @@ func (s *Service) handleMessageStream(ctx context.Context, msg *IncomingMessage,
 		assistantMsg.ModelID = customAgent.Config.ModelID
 	}
 
-	// Register inflight mapping so cross-instance /stop can find this request
-	// and write a stop event to StreamManager.
+	// Register inflight mapping so cross-instance /stop and /hint can find this request.
+	var steerSink *imSteerSink
+	if useAgent {
+		steerSink = newIMSteerSink(session.ID, requestID, string(msg.Platform), s.messageService, s.streamManager)
+	}
 	if raw, ok := s.inflight.Load(userKey); ok {
 		e := raw.(*inflightEntry)
 		e.sessionID = session.ID
 		e.assistantMessageID = assistantMsg.ID
+		e.steerSink = steerSink
 	}
 	s.storeInflightMapping(qaCtx, userKey, session.ID, assistantMsg.ID)
 	defer s.clearInflightMapping(ctx, userKey)
+	if msg.ChatType == ChatTypeGroup && strings.TrimSpace(msg.ChatID) != "" {
+		if _, ch, ok := s.GetChannelAdapter(identityChannelID(ctx)); ok && ch != nil && ch.SessionMode == string(SessionModeGroup) {
+			gKey := makeGroupInflightKey(ch.ID, msg.ChatID)
+			s.storeInflightMapping(qaCtx, gKey, session.ID, assistantMsg.ID)
+			defer s.clearInflightMapping(ctx, gKey)
+		}
+	}
 
 	// Start StreamManager stop watcher — mirrors web's handleAgentEventsForSSE
 	// stop detection. Cancels qaCtx if a stop event is written by any instance.
@@ -2953,6 +2986,9 @@ func (s *Service) handleMessageStream(ctx context.Context, msg *IncomingMessage,
 		var err error
 		req := buildIMQARequest(session, msg.Content, assistantMsg.ID, userMsg.ID, customAgent, kbIDs, msg.Quote, attachments)
 		req.ImageURLs = imageURLs
+		if steerSink != nil {
+			req.SteerSink = steerSink
+		}
 		if req.QuotedContext != "" {
 			logger.Debugf(qaCtx, "[IM] QuotedContext set: length=%d", len(req.QuotedContext))
 		}
@@ -3051,10 +3087,11 @@ loop:
 		finalDisplay = appendIMAuthNotice(finalDisplay, notice)
 		answer = appendIMAuthNotice(answer, notice)
 	}
+	s.recordOpsAssistantTurn(ctx, answer)
 	if !noVisibleContent && finalErr == nil {
 		finalDisplay = s.decorateIMAnswerWithEvidence(outCtx, msg, customAgent, kbIDs, assistantMsg.KnowledgeReferences, finalDisplay, finalErr)
+		finalDisplay = s.formatOpsWeComFinalDisplay(outCtx, msg, answer, finalDisplay)
 	}
-	s.recordOpsAssistantTurn(ctx, answer)
 
 	// Persist before exposing the completed reply so immediate feedback can resolve it.
 	assistantMsg.Content = answer
@@ -3105,9 +3142,13 @@ func (s *Service) fallbackNonStream(ctx context.Context, msg *IncomingMessage, s
 	}
 
 	outCtx := imOutboundContext(ctx)
+	finalContent := formatIMOutboundAnswerOrFallback(outCtx, answer,
+		s.newOutboundFileServiceResolver(tenant, customAgent, kbIDs))
+	if err == nil {
+		finalContent = s.formatOpsWeComFinalDisplay(outCtx, msg, answer, finalContent)
+	}
 	return adapter.SendReply(outCtx, msg, &ReplyMessage{
-		Content: formatIMOutboundAnswerOrFallback(outCtx, answer,
-			s.newOutboundFileServiceResolver(tenant, customAgent, kbIDs)),
+		Content: finalContent,
 		IsFinal: true,
 	})
 }
@@ -3229,11 +3270,16 @@ func (s *Service) runQA(ctx context.Context, session *types.Session, query strin
 		return nil
 	})
 
-	// Register inflight mapping for cross-instance /stop via StreamManager.
+	// Register inflight mapping for cross-instance /stop and /hint via StreamManager.
+	var steerSink *imSteerSink
+	if useAgent {
+		steerSink = newIMSteerSink(session.ID, requestID, "im", s.messageService, s.streamManager)
+	}
 	if raw, ok := s.inflight.Load(userKey); ok {
 		e := raw.(*inflightEntry)
 		e.sessionID = session.ID
 		e.assistantMessageID = assistantMsg.ID
+		e.steerSink = steerSink
 	}
 	s.storeInflightMapping(ctx, userKey, session.ID, assistantMsg.ID)
 	defer s.clearInflightMapping(ctx, userKey)
@@ -3252,6 +3298,9 @@ func (s *Service) runQA(ctx context.Context, session *types.Session, query strin
 		var err error
 		req := buildIMQARequest(session, query, assistantMsg.ID, userMsg.ID, customAgent, kbIDs, quote, attachments)
 		req.ImageURLs = imageURLs
+		if steerSink != nil {
+			req.SteerSink = steerSink
+		}
 		if req.QuotedContext != "" {
 			logger.Debugf(ctx, "[IM] QuotedContext set: length=%d", len(req.QuotedContext))
 		}

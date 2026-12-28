@@ -104,7 +104,7 @@ func (s *Service) resolveGroupSession(ctx context.Context, msg *IncomingMessage,
 // that should keep working alongside ops_mode (never includes KB-writing commands like /correct).
 func isOpsPassthroughCommand(content string) bool {
 	trimmed := strings.ToLower(strings.TrimSpace(opsinspect.StripAtMentions(content)))
-	for _, prefix := range []string{"/help", "/stop", "/clear", "/info"} {
+	for _, prefix := range []string{"/help", "/stop", "/clear", "/info", "/hint"} {
 		if trimmed == prefix || strings.HasPrefix(trimmed, prefix+" ") {
 			return true
 		}
@@ -361,9 +361,7 @@ func (s *Service) handleOpsInspectGate(
 		return ctx, false, nil
 	}
 	if res.Handled {
-		if err := adapter.SendReply(ctx, msg, &ReplyMessage{Content: res.Reply, IsFinal: true}); err != nil {
-			logger.Warnf(ctx, "[IM][OpsInspect] Failed to send reply: %v", err)
-		}
+		s.sendOpsPreparedReply(ctx, msg, adapter, res)
 		return ctx, true, nil
 	}
 
@@ -393,6 +391,105 @@ func (s *Service) handleOpsInspectGate(
 		}
 	}
 	return ctx, false, nil
+}
+
+// sendOpsPreparedReply sends a PrepareResult reply and, when an offline report
+// attachment is attached (e.g. 下载文档), uploads it via FileSender if supported.
+func (s *Service) sendOpsPreparedReply(ctx context.Context, msg *IncomingMessage, adapter Adapter, res *opsinspect.PrepareResult) {
+	if res == nil {
+		return
+	}
+	if res.FileAttachment != nil {
+		fs, ok := adapter.(FileSender)
+		if !ok {
+			_ = adapter.SendReply(ctx, msg, &ReplyMessage{
+				Content: "⚠️ 当前渠道暂不支持离线文件直传，请回复 **`查看详情`** 展开完整报告，或前往 **Web 运维工作区** 查看。",
+				IsFinal: true,
+			})
+			return
+		}
+		if err := fs.SendFile(ctx, msg, res.FileAttachment.FileName, res.FileAttachment.Data); err != nil {
+			logger.Warnf(ctx, "[IM][OpsInspect] Failed to send offline report file %s: %v", res.FileAttachment.FileName, err)
+			_ = adapter.SendReply(ctx, msg, &ReplyMessage{
+				Content: fmt.Sprintf("⚠️ 离线报告推送失败（%v）。\n请回复 **`查看详情`** 展开完整报告，或前往 **Web 运维工作区** 查看。", err),
+				IsFinal: true,
+			})
+			return
+		}
+	}
+	if strings.TrimSpace(res.Reply) != "" {
+		if err := adapter.SendReply(ctx, msg, &ReplyMessage{Content: res.Reply, IsFinal: true}); err != nil {
+			logger.Warnf(ctx, "[IM][OpsInspect] Failed to send reply: %v", err)
+		}
+	}
+}
+
+// formatOpsWeComFinalDisplay renders the concise conclusion card for WeCom
+// remote-debug turns whose full report is persisted in the ticket workspace.
+// Database assistantMsg.Content and local reports/latest.md always keep the full text.
+func (s *Service) formatOpsWeComFinalDisplay(ctx context.Context, msg *IncomingMessage, fullAnswer, fallbackDisplay string) string {
+	if s == nil || s.opsInspect == nil || msg == nil || msg.Platform != PlatformWeCom {
+		return fallbackDisplay
+	}
+	tc := opsinspect.TurnContextFromContext(ctx)
+	if tc == nil {
+		return fallbackDisplay
+	}
+	card := s.opsInspect.FormatWeComBriefReply(tc, fullAnswer)
+	if card == fullAnswer {
+		return fallbackDisplay
+	}
+	return card
+}
+
+const (
+	opsRemoteDebugWelcomeText = "你好！我是现场运维只读排查助手（全程严格只读，不修改目标环境）。\n\n" +
+		"请携带 **ONES 工单信息** 与 **NPC 入口地址** `@我` 发起排查，或引用工单通知消息后 `@我`。\n\n" +
+		"常用指令：\n" +
+		"· `/ops status` — 查看当前群绑定的工单与排查状态\n" +
+		"· `/hint <线索>` — 排查运行中不中断注入新线索\n" +
+		"· `/stop` — 中止当前正在进行的排查\n" +
+		"· `查看详情` — 展开最新完整排查报告\n" +
+		"· `下载文档` / `下载文档 md` — 获取离线 Word/Markdown 报告\n" +
+		"· `/review <复盘结论>` — 追加故障复盘记录\n" +
+		"· `/ops reset` — 解绑当前工单并切换新工单"
+
+	opsQAOnlyWelcomeText = "你好！我是团队运维知识库问答助手，直接发消息（群聊请 `@我`）即可提问。\n\n" +
+		"常用指令：\n" +
+		"· `/search <关键词>` — 检索知识库原文片段\n" +
+		"· `/hint <线索>` — 运行中不中断补充线索\n" +
+		"· `/stop` — 中止当前正在生成的回答\n" +
+		"· `/clear` — 清空对话上下文\n" +
+		"· `/help` — 查看完整使用说明"
+)
+
+// resolveChannelWelcomeMessage returns a role-specific enter_chat welcome message
+// for ops agents; empty string lets the adapter fall back to its built-in default.
+func (s *Service) resolveChannelWelcomeMessage(ctx context.Context, channelID string) string {
+	if s == nil || channelID == "" {
+		return ""
+	}
+	_, ch, ok := s.GetChannelAdapter(channelID)
+	if !ok || ch == nil || strings.TrimSpace(ch.AgentID) == "" || s.agentService == nil || s.tenantService == nil {
+		return ""
+	}
+	tenant, err := s.tenantService.GetTenantByID(ctx, ch.TenantID)
+	if err != nil || tenant == nil {
+		return ""
+	}
+	agentCtx := context.WithValue(ctx, types.TenantInfoContextKey, tenant)
+	agent, err := s.agentService.GetAgentByID(agentCtx, ch.AgentID)
+	if err != nil || agent == nil {
+		return ""
+	}
+	policy := resolveOpsPolicy(agent)
+	if !policy.Enabled {
+		return ""
+	}
+	if policy.EnableReadonlySSH || policy.PersistWorkspace {
+		return opsRemoteDebugWelcomeText
+	}
+	return opsQAOnlyWelcomeText
 }
 
 // recordOpsAssistantTurn persists the completed assistant reply into the shared local ticket directory.
@@ -482,7 +579,7 @@ func (s *Service) runPackBackedOpsGate(
 		return ctx, false, nil
 	}
 	if res.Handled {
-		_ = adapter.SendReply(ctx, msg, &ReplyMessage{Content: res.Reply, IsFinal: true})
+		s.sendOpsPreparedReply(ctx, msg, adapter, res)
 		return ctx, true, nil
 	}
 	if res.RedactedContent != "" {

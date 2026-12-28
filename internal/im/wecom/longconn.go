@@ -13,6 +13,9 @@ package wecom
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -31,17 +34,28 @@ import (
 const (
 	defaultWSEndpoint = "wss://openws.work.weixin.qq.com"
 
-	cmdSubscribe     = "aibot_subscribe"
-	cmdPing          = "ping"
-	cmdMsgCallback   = "aibot_msg_callback"
-	cmdEventCallback = "aibot_event_callback"
-	cmdResponse      = "aibot_respond_msg"
-	cmdWelcome       = "aibot_respond_welcome_msg"
+	cmdSubscribe         = "aibot_subscribe"
+	cmdPing              = "ping"
+	cmdMsgCallback       = "aibot_msg_callback"
+	cmdEventCallback     = "aibot_event_callback"
+	cmdResponse          = "aibot_respond_msg"
+	cmdWelcome           = "aibot_respond_welcome_msg"
+	cmdSendMsg           = "aibot_send_msg"
+	cmdUploadMediaInit   = "aibot_upload_media_init"
+	cmdUploadMediaChunk  = "aibot_upload_media_chunk"
+	cmdUploadMediaFinish = "aibot_upload_media_finish"
 
 	defaultHeartbeatInterval    = 30 * time.Second
 	defaultReconnectBaseDelay   = 1 * time.Second
 	defaultReconnectMaxDelay    = 30 * time.Second
 	defaultMaxReconnectAttempts = -1 // infinite
+
+	// WeCom enforces a 10-minute hard limit on a single streaming reply bubble.
+	// Seal proactively at 9 minutes and deliver the final report via aibot_send_msg.
+	defaultStreamMaxAge    = 540 * time.Second
+	proactiveMaxChunkBytes = 16000
+	uploadMediaChunkSize   = 512 * 1024
+	streamSealNotice       = "\n\n---\n> ⏳ 本次排查较深入，已接近企微单气泡 10 分钟刷新上限；排查仍在后台继续，完成后将自动发送新消息推送最终结论。"
 
 	// readTimeout is how long the receive loop waits for any message (including
 	// heartbeat pong) before treating the connection as dead. Set to 3× heartbeat
@@ -142,6 +156,12 @@ func feedbackForReply(incoming *im.IncomingMessage) *replyFeedback {
 // MessageHandler is called when an IM message is received via long connection.
 type MessageHandler func(ctx context.Context, msg *im.IncomingMessage) error
 
+type streamSession struct {
+	buf       strings.Builder
+	startedAt time.Time
+	sealed    bool
+}
+
 // LongConnClient manages a WeCom intelligent bot WebSocket long connection.
 type LongConnClient struct {
 	botID            string
@@ -154,11 +174,21 @@ type LongConnClient struct {
 	mu     sync.Mutex
 	closed atomic.Bool
 
-	// streamBufs tracks accumulated content per stream ID.
+	// streamBufs tracks accumulated content and lifecycle per stream ID.
 	// WeCom stream protocol is replace-based: each frame's content replaces
 	// the previously displayed text, so we must send the full accumulated text.
 	streamBufsMu sync.Mutex
-	streamBufs   map[string]*strings.Builder
+	streamBufs   map[string]*streamSession
+
+	streamMaxAge        time.Duration
+	proactiveChunkDelay time.Duration
+	proactiveMu         sync.Mutex
+
+	pendingMu   sync.Mutex
+	pendingAcks map[string]chan wsFrame
+
+	welcomeMu       sync.RWMutex
+	welcomeProvider func(ctx context.Context) string
 
 	// botDisplayName caches the bot's display name for @mention stripping.
 	// Set from credentials "bot_name", or learned from double-space messages.
@@ -177,11 +207,14 @@ func NewLongConnClient(botID, secret, wsEndpoint, botName string, handler Messag
 		return nil, fmt.Errorf("invalid ws_endpoint: %w", err)
 	}
 	c := &LongConnClient{
-		botID:            botID,
-		secret:           secret,
-		endpoint:         wsEndpoint,
-		extraAllowedHost: extraHostFromEndpoint(wsEndpoint, defaultWSEndpoint),
-		handler:          handler,
+		botID:               botID,
+		secret:              secret,
+		endpoint:            wsEndpoint,
+		extraAllowedHost:    extraHostFromEndpoint(wsEndpoint, defaultWSEndpoint),
+		handler:             handler,
+		streamMaxAge:        defaultStreamMaxAge,
+		proactiveChunkDelay: time.Second,
+		pendingAcks:         make(map[string]chan wsFrame),
 	}
 	if botName != "" {
 		c.botDisplayName.Store(botName)
@@ -288,9 +321,29 @@ type welcomeTextBody struct {
 	} `json:"text"`
 }
 
+// SetWelcomeProvider installs an optional callback to customize enter_chat
+// welcome text per channel / bound agent role.
+func (c *LongConnClient) SetWelcomeProvider(fn func(ctx context.Context) string) {
+	c.welcomeMu.Lock()
+	defer c.welcomeMu.Unlock()
+	c.welcomeProvider = fn
+}
+
+func (c *LongConnClient) resolveWelcomeContent(ctx context.Context) string {
+	c.welcomeMu.RLock()
+	fn := c.welcomeProvider
+	c.welcomeMu.RUnlock()
+	if fn != nil {
+		if text := strings.TrimSpace(fn(ctx)); text != "" {
+			return text
+		}
+	}
+	return defaultWelcomeContent
+}
+
 func (c *LongConnClient) sendWelcomeMsg(ctx context.Context, reqID string) error {
 	body := welcomeTextBody{MsgType: "text"}
-	body.Text.Content = defaultWelcomeContent
+	body.Text.Content = c.resolveWelcomeContent(ctx)
 	bodyBytes, err := json.Marshal(body)
 	if err != nil {
 		return fmt.Errorf("marshal welcome body: %w", err)
@@ -303,6 +356,327 @@ func (c *LongConnClient) sendWelcomeMsg(ctx context.Context, reqID string) error
 	err = c.writeJSON(frame)
 	logger.Infof(ctx, "[WeCom] Welcome frame: req_id=%s bytes=%d sent=%t", reqID, len(body.Text.Content), err == nil)
 	return err
+}
+
+func (c *LongConnClient) effectiveStreamMaxAge() time.Duration {
+	if c.streamMaxAge > 0 {
+		return c.streamMaxAge
+	}
+	return defaultStreamMaxAge
+}
+
+func targetChatIDForIncoming(incoming *im.IncomingMessage) string {
+	if incoming == nil {
+		return ""
+	}
+	if incoming.ChatType == im.ChatTypeGroup && incoming.ChatID != "" {
+		return incoming.ChatID
+	}
+	return incoming.UserID
+}
+
+func wecomChatTypeInt(chatType im.ChatType) int {
+	if chatType == im.ChatTypeGroup {
+		return 2
+	}
+	return 1
+}
+
+// sendAndWaitAck sends a WebSocket frame carrying req_id and waits for the
+// gateway ACK frame matching that req_id.
+func (c *LongConnClient) sendAndWaitAck(ctx context.Context, frame wsFrame, timeout time.Duration) (wsFrame, error) {
+	if frame.Headers == nil {
+		frame.Headers = map[string]string{}
+	}
+	reqID := frame.Headers["req_id"]
+	if reqID == "" {
+		reqID = "req_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+		frame.Headers["req_id"] = reqID
+	}
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ch := make(chan wsFrame, 1)
+	c.pendingMu.Lock()
+	if c.pendingAcks == nil {
+		c.pendingAcks = make(map[string]chan wsFrame)
+	}
+	c.pendingAcks[reqID] = ch
+	c.pendingMu.Unlock()
+	defer func() {
+		c.pendingMu.Lock()
+		delete(c.pendingAcks, reqID)
+		c.pendingMu.Unlock()
+	}()
+
+	if err := c.writeJSON(frame); err != nil {
+		return wsFrame{}, err
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case resp := <-ch:
+		if resp.ErrCode != 0 {
+			return resp, fmt.Errorf("WeCom API error: code=%d msg=%s", resp.ErrCode, resp.ErrMsg)
+		}
+		return resp, nil
+	case <-ctx.Done():
+		return wsFrame{}, ctx.Err()
+	case <-timer.C:
+		return wsFrame{}, fmt.Errorf("timeout waiting for WeCom ack req_id=%s", reqID)
+	}
+}
+
+func (c *LongConnClient) resolvePendingAck(frame wsFrame) bool {
+	if frame.Headers == nil {
+		return false
+	}
+	reqID := frame.Headers["req_id"]
+	if reqID == "" {
+		return false
+	}
+	c.pendingMu.Lock()
+	ch, ok := c.pendingAcks[reqID]
+	c.pendingMu.Unlock()
+	if !ok {
+		return false
+	}
+	select {
+	case ch <- frame:
+	default:
+	}
+	return true
+}
+
+// splitUTF8ByBytes splits text into UTF-8 chunks each at most maxBytes bytes,
+// preferring line boundaries and falling back to rune boundaries for long lines.
+func splitUTF8ByBytes(text string, maxBytes int) []string {
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		return []string{text}
+	}
+	var parts []string
+	var buf strings.Builder
+	flushBuf := func() {
+		if buf.Len() > 0 {
+			parts = append(parts, buf.String())
+			buf.Reset()
+		}
+	}
+	for len(text) > 0 {
+		lineEnd := strings.IndexByte(text, '\n')
+		var line string
+		if lineEnd >= 0 {
+			line = text[:lineEnd+1]
+			text = text[lineEnd+1:]
+		} else {
+			line = text
+			text = ""
+		}
+		if len(line) <= maxBytes {
+			if buf.Len() > 0 && buf.Len()+len(line) > maxBytes {
+				flushBuf()
+			}
+			buf.WriteString(line)
+			continue
+		}
+		// Single line exceeds maxBytes: split on UTF-8 rune boundaries.
+		flushBuf()
+		for len(line) > 0 {
+			if len(line) <= maxBytes {
+				buf.WriteString(line)
+				break
+			}
+			cut := maxBytes
+			for cut > 0 && !utf8.RuneStart(line[cut]) {
+				cut--
+			}
+			if cut == 0 {
+				_, size := utf8.DecodeRuneInString(line)
+				cut = size
+			}
+			parts = append(parts, line[:cut])
+			line = line[cut:]
+		}
+	}
+	flushBuf()
+	if len(parts) == 0 {
+		return []string{""}
+	}
+	return parts
+}
+
+// SendProactiveMarkdown pushes a Markdown message via aibot_send_msg, splitting
+// content cleanly at UTF-8 byte boundaries when it exceeds 16KB.
+func (c *LongConnClient) SendProactiveMarkdown(ctx context.Context, chatID string, chatType im.ChatType, content string) error {
+	if strings.TrimSpace(chatID) == "" {
+		return fmt.Errorf("missing target chatid for proactive markdown send")
+	}
+	chunks := splitUTF8ByBytes(content, proactiveMaxChunkBytes)
+	chatTypeInt := wecomChatTypeInt(chatType)
+
+	c.proactiveMu.Lock()
+	defer c.proactiveMu.Unlock()
+
+	for idx, part := range chunks {
+		if idx > 0 && c.proactiveChunkDelay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(c.proactiveChunkDelay):
+			}
+		}
+		payload := map[string]any{
+			"chatid":    chatID,
+			"chat_type": chatTypeInt,
+			"msgtype":   "markdown",
+			"markdown":  map[string]string{"content": part},
+		}
+		bodyBytes, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("marshal proactive markdown: %w", err)
+		}
+		reqID := "push_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+		frame := wsFrame{
+			Cmd:     cmdSendMsg,
+			Headers: map[string]string{"req_id": reqID},
+			Body:    bodyBytes,
+		}
+		if err := c.writeJSON(frame); err != nil {
+			return fmt.Errorf("send proactive markdown chunk %d/%d: %w", idx+1, len(chunks), err)
+		}
+		logger.Infof(ctx, "[WeCom] Proactive markdown sent: chat=%s type=%s chunk=%d/%d bytes=%d",
+			chatID, chatType, idx+1, len(chunks), len(part))
+	}
+	return nil
+}
+
+// UploadMediaFile uploads binary media using WeCom's 3-stage chunked long-connection
+// protocol (init -> chunk -> finish) and returns the temporary media_id.
+func (c *LongConnClient) UploadMediaFile(ctx context.Context, fileName string, data []byte, mediaType string) (string, error) {
+	if len(data) == 0 {
+		return "", fmt.Errorf("cannot upload empty media file")
+	}
+	if strings.TrimSpace(fileName) == "" {
+		fileName = "report.md"
+	}
+	if strings.TrimSpace(mediaType) == "" {
+		mediaType = "file"
+	}
+	totalSize := len(data)
+	totalChunks := (totalSize + uploadMediaChunkSize - 1) / uploadMediaChunkSize
+	sum := md5.Sum(data)
+	md5Hex := hex.EncodeToString(sum[:])
+
+	c.proactiveMu.Lock()
+	defer c.proactiveMu.Unlock()
+
+	initBody, _ := json.Marshal(map[string]any{
+		"type":         mediaType,
+		"filename":     fileName,
+		"total_size":   totalSize,
+		"total_chunks": totalChunks,
+		"md5":          md5Hex,
+	})
+	initResp, err := c.sendAndWaitAck(ctx, wsFrame{
+		Cmd:     cmdUploadMediaInit,
+		Headers: map[string]string{"req_id": "up_init_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]},
+		Body:    initBody,
+	}, 30*time.Second)
+	if err != nil {
+		return "", fmt.Errorf("upload media init: %w", err)
+	}
+	uploadID := extractStringField(initResp.Body, "upload_id")
+	if uploadID == "" {
+		return "", fmt.Errorf("upload media init missing upload_id: %s", string(initResp.Body))
+	}
+
+	for idx := 0; idx < totalChunks; idx++ {
+		start := idx * uploadMediaChunkSize
+		end := start + uploadMediaChunkSize
+		if end > totalSize {
+			end = totalSize
+		}
+		chunkBody, _ := json.Marshal(map[string]any{
+			"upload_id":   uploadID,
+			"chunk_index": idx,
+			"base64_data": base64.StdEncoding.EncodeToString(data[start:end]),
+		})
+		if _, err := c.sendAndWaitAck(ctx, wsFrame{
+			Cmd:     cmdUploadMediaChunk,
+			Headers: map[string]string{"req_id": fmt.Sprintf("up_chk_%d_%s", idx, strings.ReplaceAll(uuid.NewString(), "-", "")[:8])},
+			Body:    chunkBody,
+		}, 30*time.Second); err != nil {
+			return "", fmt.Errorf("upload media chunk %d/%d: %w", idx+1, totalChunks, err)
+		}
+	}
+
+	finBody, _ := json.Marshal(map[string]any{"upload_id": uploadID})
+	finResp, err := c.sendAndWaitAck(ctx, wsFrame{
+		Cmd:     cmdUploadMediaFinish,
+		Headers: map[string]string{"req_id": "up_fin_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]},
+		Body:    finBody,
+	}, 30*time.Second)
+	if err != nil {
+		return "", fmt.Errorf("upload media finish: %w", err)
+	}
+	mediaID := extractStringField(finResp.Body, "media_id")
+	if mediaID == "" {
+		return "", fmt.Errorf("upload media finish missing media_id: %s", string(finResp.Body))
+	}
+	logger.Infof(ctx, "[WeCom] Uploaded media file: name=%s bytes=%d chunks=%d", fileName, totalSize, totalChunks)
+	return mediaID, nil
+}
+
+func extractStringField(raw json.RawMessage, key string) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return ""
+	}
+	if v, ok := m[key].(string); ok && v != "" {
+		return v
+	}
+	if body, ok := m["body"].(map[string]any); ok {
+		if v, ok := body[key].(string); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+// SendProactiveFile uploads a file and delivers it via aibot_send_msg (msgtype=file).
+func (c *LongConnClient) SendProactiveFile(ctx context.Context, chatID string, chatType im.ChatType, fileName string, data []byte) error {
+	if strings.TrimSpace(chatID) == "" {
+		return fmt.Errorf("missing target chatid for proactive file send")
+	}
+	mediaID, err := c.UploadMediaFile(ctx, fileName, data, "file")
+	if err != nil {
+		return err
+	}
+	c.proactiveMu.Lock()
+	defer c.proactiveMu.Unlock()
+
+	body, err := json.Marshal(map[string]any{
+		"chatid":    chatID,
+		"chat_type": wecomChatTypeInt(chatType),
+		"msgtype":   "file",
+		"file":      map[string]string{"media_id": mediaID},
+	})
+	if err != nil {
+		return fmt.Errorf("marshal proactive file: %w", err)
+	}
+	_, err = c.sendAndWaitAck(ctx, wsFrame{
+		Cmd:     cmdSendMsg,
+		Headers: map[string]string{"req_id": "file_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]},
+		Body:    body,
+	}, 20*time.Second)
+	if err != nil {
+		return fmt.Errorf("send proactive file: %w", err)
+	}
+	logger.Infof(ctx, "[WeCom] Proactive file sent: chat=%s type=%s name=%s bytes=%d", chatID, chatType, fileName, len(data))
+	return nil
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -320,9 +694,9 @@ func (c *LongConnClient) StartStream(ctx context.Context, incoming *im.IncomingM
 	// Initialize the accumulation buffer for this stream
 	c.streamBufsMu.Lock()
 	if c.streamBufs == nil {
-		c.streamBufs = make(map[string]*strings.Builder)
+		c.streamBufs = make(map[string]*streamSession)
 	}
-	c.streamBufs[streamID] = &strings.Builder{}
+	c.streamBufs[streamID] = &streamSession{startedAt: time.Now()}
 	c.streamBufsMu.Unlock()
 
 	// Establish the reply immediately: WeCom only accepts feedback metadata on
@@ -338,27 +712,60 @@ func (c *LongConnClient) StartStream(ctx context.Context, incoming *im.IncomingM
 }
 
 // UpdateStreamContent replaces the user-visible stream text (WeCom replace protocol).
+// Near WeCom's 10-minute bubble ceiling (default 9 min), it proactively seals the
+// bubble with finish=true so EndStream delivers the final result via aibot_send_msg.
 func (c *LongConnClient) UpdateStreamContent(ctx context.Context, incoming *im.IncomingMessage, streamID string, fullContent string) error {
 	if fullContent == "" {
 		return nil
 	}
 
 	c.streamBufsMu.Lock()
-	buf, ok := c.streamBufs[streamID]
+	sess, ok := c.streamBufs[streamID]
 	if !ok {
 		c.streamBufsMu.Unlock()
 		return fmt.Errorf("unknown stream ID: %s", streamID)
 	}
-	buf.Reset()
-	buf.WriteString(fullContent)
+	sess.buf.Reset()
+	sess.buf.WriteString(fullContent)
+	if sess.sealed {
+		c.streamBufsMu.Unlock()
+		return nil
+	}
+	if time.Since(sess.startedAt) >= c.effectiveStreamMaxAge() {
+		sess.sealed = true
+		c.streamBufsMu.Unlock()
+		logger.Infof(ctx, "[WeCom] Sealing stream %s at %v; final reply will use proactive push", streamID, c.effectiveStreamMaxAge())
+		return c.sendStreamFrame(incoming, streamID, fullContent+streamSealNotice, true)
+	}
 	c.streamBufsMu.Unlock()
 
 	return c.sendStreamFrame(incoming, streamID, fullContent, false)
 }
 
 // FinalizeStream replaces the display with answer-only content before the stream ends.
+// If the stream is already sealed or past the 9-minute threshold, it defers delivery
+// to EndStream's proactive push path.
 func (c *LongConnClient) FinalizeStream(ctx context.Context, incoming *im.IncomingMessage, streamID string, finalContent string) error {
-	return c.UpdateStreamContent(ctx, incoming, streamID, finalContent)
+	if finalContent == "" {
+		return nil
+	}
+
+	c.streamBufsMu.Lock()
+	sess, ok := c.streamBufs[streamID]
+	if !ok {
+		c.streamBufsMu.Unlock()
+		return fmt.Errorf("unknown stream ID: %s", streamID)
+	}
+	sess.buf.Reset()
+	sess.buf.WriteString(finalContent)
+	if sess.sealed || time.Since(sess.startedAt) >= c.effectiveStreamMaxAge() {
+		sess.sealed = true
+		c.streamBufsMu.Unlock()
+		return nil
+	}
+	c.streamBufsMu.Unlock()
+
+	return c.sendStreamFrame(incoming, streamID, finalContent, false)
 }
 
 // SendStreamChunk is deprecated; kept as an alias for UpdateStreamContent.
@@ -367,16 +774,27 @@ func (c *LongConnClient) SendStreamChunk(ctx context.Context, incoming *im.Incom
 }
 
 // EndStream sends the final frame with the full accumulated content and cleans up.
-// It retries briefly if the connection is temporarily unavailable during a reconnect.
+// If the stream exceeded the 9-minute seal threshold or final frame retries fail,
+// it delivers the final content proactively via aibot_send_msg.
 func (c *LongConnClient) EndStream(ctx context.Context, incoming *im.IncomingMessage, streamID string) error {
 	c.streamBufsMu.Lock()
-	buf, ok := c.streamBufs[streamID]
+	sess, ok := c.streamBufs[streamID]
 	var fullContent string
+	var needProactive bool
 	if ok {
-		fullContent = buf.String()
+		fullContent = sess.buf.String()
+		needProactive = sess.sealed || time.Since(sess.startedAt) >= c.effectiveStreamMaxAge()
 		delete(c.streamBufs, streamID)
 	}
 	c.streamBufsMu.Unlock()
+
+	if needProactive {
+		target := targetChatIDForIncoming(incoming)
+		if target != "" {
+			return c.SendProactiveMarkdown(ctx, target, incoming.ChatType, fullContent)
+		}
+		return fmt.Errorf("stream %s sealed without target chatid for proactive push", streamID)
+	}
 
 	err := c.sendStreamFrame(incoming, streamID, fullContent, true)
 	if err == nil {
@@ -391,6 +809,14 @@ func (c *LongConnClient) EndStream(ctx context.Context, incoming *im.IncomingMes
 		case <-time.After(500 * time.Millisecond):
 		}
 		if retryErr := c.sendStreamFrame(incoming, streamID, fullContent, true); retryErr == nil {
+			return nil
+		}
+	}
+
+	// Last-resort fallback: push the final answer proactively so it is never lost.
+	if target := targetChatIDForIncoming(incoming); target != "" && fullContent != "" {
+		if pushErr := c.SendProactiveMarkdown(ctx, target, incoming.ChatType, fullContent); pushErr == nil {
+			logger.Infof(ctx, "[WeCom] EndStream fell back to proactive push successfully: stream_id=%s", streamID)
 			return nil
 		}
 	}
@@ -493,6 +919,9 @@ func (c *LongConnClient) connectAndRun(ctx context.Context) error {
 			// Detach from connection ctx so in-flight messages survive reconnects.
 			go c.handleCallback(context.WithoutCancel(ctx), conn, frame)
 		default:
+			if c.resolvePendingAck(frame) {
+				continue
+			}
 			// A successful socket write is not a successful platform delivery.
 			// Keep platform rejections visible without logging answer bodies.
 			if frame.ErrCode != 0 {

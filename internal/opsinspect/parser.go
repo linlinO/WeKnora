@@ -55,10 +55,11 @@ var (
 
 	boilerplateRe = regexp.MustCompile(`(?i)^(?:在本群添加知识库助手|打开「添加成员」→「智能机器人」|远程项目现场排查提示|如有远程项目[，,]?请先安装\s*NPC|如已安装\s*NPC[，,]?请打开)`)
 
-	opsResetRe  = regexp.MustCompile(`(?is)^(?:/ops\s+(?:reset|switch)|重置工单|切换工单)(?:\s+(.*))?$`)
-	opsStatusRe = regexp.MustCompile(`(?i)^(?:/ops\s+status|工单状态|当前工单|排查状态)[!！。.\s]*$`)
-	opsDetailRe = regexp.MustCompile(`(?i)^(?:/detail|查看详情|详情|完整报告|看详情|展开详情|查看报告)[!！。.\s]*$`)
-	opsReviewRe = regexp.MustCompile(`(?is)^(?:/review|复盘|记录复盘)\s*[:：]?\s*(.*)$`)
+	opsResetRe       = regexp.MustCompile(`(?is)^(?:/ops\s+(?:reset|switch)|重置工单|切换工单)(?:\s+(.*))?$`)
+	opsStatusRe      = regexp.MustCompile(`(?i)^(?:/ops\s+status|工单状态|当前工单|排查状态)[!！。.\s]*$`)
+	opsDetailRe      = regexp.MustCompile(`(?i)^(?:/detail|查看详情|详情|完整报告|看详情|展开详情|查看报告)[!！。.\s]*$`)
+	opsDownloadDocRe = regexp.MustCompile(`(?i)^(?:下载文档|导出文档|发文档|下载报告|导出报告|离线文档|/doc)(?:\s+(md|docx))?[!！。.\s]*$`)
+	opsReviewRe      = regexp.MustCompile(`(?is)^(?:/review|复盘|记录复盘)\s*[:：]?\s*(.*)$`)
 
 	inlineSSHLineRe        = regexp.MustCompile(`(?im)^(\s*[-*•· ]*(?:ssh\s*信息|ssh)\s*[:：]\s*)(.+)$`)
 	inlinePassDelimRe      = regexp.MustCompile(`(?i)((?:(?:ssh|登录|服务器|主机|设备|root)?\s*(?:密码|口令)|\b(?:password|passwd|pass|pwd))\s*[:：=]\s*)([^\s/，,。;；）】》]+)`)
@@ -171,6 +172,13 @@ func ParseOpsCommand(raw string) (OpsCommand, bool) {
 	}
 	if opsDetailRe.MatchString(text) {
 		return OpsCommand{Name: "detail"}, true
+	}
+	if m := opsDownloadDocRe.FindStringSubmatch(text); len(m) == 2 {
+		fmtArg := strings.ToLower(strings.TrimSpace(m[1]))
+		if fmtArg == "" {
+			fmtArg = "docx"
+		}
+		return OpsCommand{Name: "download_doc", Arg: fmtArg}, true
 	}
 	if m := opsReviewRe.FindStringSubmatch(text); len(m) == 2 {
 		return OpsCommand{Name: "review", Arg: strings.TrimSpace(m[1])}, true

@@ -372,6 +372,14 @@ type TurnContext struct {
 	ExtractorID string
 	Slots       map[string]any
 	RenderSlots []string
+	StartedAt   time.Time
+}
+
+// OpsFileAttachment carries an offline report generated on demand (e.g. .docx / .md)
+// for IM adapters implementing FileSender.
+type OpsFileAttachment struct {
+	FileName string
+	Data     []byte
 }
 
 type turnContextKey struct{}

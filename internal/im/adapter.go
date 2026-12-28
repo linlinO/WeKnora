@@ -193,3 +193,15 @@ type FileDownloader interface {
 	// Returns the file content reader, the resolved file name, and any error.
 	DownloadFile(ctx context.Context, msg *IncomingMessage) (io.ReadCloser, string, error)
 }
+
+// FileSender is an optional interface that adapters can implement to push
+// generated offline files (e.g. .docx / .md reports) back into the IM chat.
+type FileSender interface {
+	SendFile(ctx context.Context, incoming *IncomingMessage, fileName string, data []byte) error
+}
+
+// WelcomeConfigurable is an optional interface for adapters that support
+// enter_chat welcome messages tailored per channel / bound agent role.
+type WelcomeConfigurable interface {
+	SetWelcomeProvider(fn func(ctx context.Context) string)
+}

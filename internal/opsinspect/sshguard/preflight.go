@@ -4,12 +4,18 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-var safeModRe = regexp.MustCompile(`^[A-Za-z0-9._\-]{2,40}$`)
+var (
+	safeModRe = regexp.MustCompile(`^[A-Za-z0-9._\-]{2,40}$`)
+	idTokenRe = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9_.\-]{2,64}`)
+	pureDigRe = regexp.MustCompile(`^\d+$`)
+	ipv4TokRe = regexp.MustCompile(`^\d{1,3}(?:\.\d{1,3}){3}$`)
+)
 
 type PreflightProbe struct {
 	Label    string
@@ -26,12 +32,64 @@ type PreflightOptions struct {
 	DefaultPort      int
 	DeployMode       string
 	Modules          []string
+	DeviceOrPoint    string
+	ExtraNotes       []string
 	AllowedTargets   string
 	CommandPolicy    CommandPolicy
 	OnAudit          func(AuditEntry)
 }
 
-func BuildPreflightPlan(deployMode string, modules []string) []PreflightProbe {
+// ExtractSearchTokens extracts high-signal identifier tokens (device/point IDs, plan IDs, etc.)
+// from incident metadata for targeted first-round log probes.
+func ExtractSearchTokens(deviceOrPoint string, extraNotes []string, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var candidates []string
+	add := func(tok string) {
+		tok = strings.TrimSpace(tok)
+		if tok == "" || seen[tok] {
+			return
+		}
+		if pureDigRe.MatchString(tok) && len(tok) < 4 {
+			return
+		}
+		if ipv4TokRe.MatchString(tok) {
+			return
+		}
+		seen[tok] = true
+		candidates = append(candidates, tok)
+	}
+	if strings.TrimSpace(deviceOrPoint) != "" {
+		for _, tok := range idTokenRe.FindAllString(deviceOrPoint, -1) {
+			add(tok)
+		}
+	}
+	for _, note := range extraNotes {
+		val := note
+		if idx := strings.IndexAny(note, ":："); idx >= 0 {
+			val = strings.TrimSpace(note[idx+1:])
+		}
+		for _, tok := range idTokenRe.FindAllString(val, -1) {
+			add(tok)
+		}
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		hi := strings.ContainsAny(candidates[i], "_-")
+		hj := strings.ContainsAny(candidates[j], "_-")
+		if hi != hj {
+			return hi
+		}
+		return len(candidates[i]) > len(candidates[j])
+	})
+	if len(candidates) > limit {
+		return candidates[:limit]
+	}
+	return candidates
+}
+
+func BuildPreflightPlan(deployMode string, modules []string, searchTokens ...string) []PreflightProbe {
 	nodes := []string{"direct"}
 	if strings.EqualFold(strings.TrimSpace(deployMode), "dual") {
 		nodes = []string{"master", "slave"}
@@ -71,7 +129,7 @@ func BuildPreflightPlan(deployMode string, modules []string) []PreflightProbe {
 				MaxChars: 900,
 			})
 		}
-		for _, mod := range mods {
+		for idx, mod := range mods {
 			logPath := "/opt/log/" + mod + ".log"
 			probes = append(probes,
 				PreflightProbe{
@@ -87,6 +145,25 @@ func BuildPreflightPlan(deployMode string, modules []string) []PreflightProbe {
 					MaxChars: 1200,
 				},
 			)
+			if idx == 0 {
+				added := 0
+				for _, tok := range searchTokens {
+					tok = strings.TrimSpace(tok)
+					if tok == "" {
+						continue
+					}
+					probes = append(probes, PreflightProbe{
+						Label:    fmt.Sprintf("%s 定向线索 `%s`", mod, tok),
+						Node:     node,
+						Command:  fmt.Sprintf("grep -aF %s %s | tail -n 25", ShellQuote(tok), ShellQuote(logPath)),
+						MaxChars: 1200,
+					})
+					added++
+					if added >= 2 {
+						break
+					}
+				}
+			}
 		}
 	}
 	return probes
@@ -100,7 +177,8 @@ func RunPreflightTriage(ctx context.Context, opts PreflightOptions) (string, int
 	if err := ValidateAllowedTarget(host, opts.AllowedTargets); err != nil {
 		return "", 0, 0, err
 	}
-	probes := BuildPreflightPlan(opts.DeployMode, opts.Modules)
+	tokens := ExtractSearchTokens(opts.DeviceOrPoint, opts.ExtraNotes, 2)
+	probes := BuildPreflightPlan(opts.DeployMode, opts.Modules, tokens...)
 	if len(probes) == 0 {
 		return "", 0, 0, nil
 	}

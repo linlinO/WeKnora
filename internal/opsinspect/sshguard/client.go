@@ -172,6 +172,86 @@ func (c *Client) recordAudit(node, route, cmd, status string, exitCode int, durM
 	})
 }
 
+const minSlowScanTimeout = 180 * time.Second
+
+var slowScanBaseCommands = map[string]bool{
+	"zgrep": true, "zcat": true, "xzcat": true, "bzcat": true,
+	"tar": true, "unzip": true, "gzip": true,
+}
+
+// EffectiveCommandTimeout extends the execution timeout to at least 180s for
+// archive/compressed-log scanning commands (unwrapping a leading timeout wrapper).
+func EffectiveCommandTimeout(command string, base time.Duration) time.Duration {
+	if base <= 0 {
+		base = 60 * time.Second
+	}
+	eff := base
+	for _, seg := range splitPipeline(command) {
+		tokens, err := splitPOSIXArgs(seg)
+		if err != nil {
+			tokens = strings.Fields(seg)
+		}
+		if len(tokens) == 0 {
+			continue
+		}
+		cmdName := tokens[0]
+		if idx := strings.LastIndex(cmdName, "/"); idx >= 0 {
+			cmdName = cmdName[idx+1:]
+		}
+		if cmdName == "timeout" {
+			idx := 1
+			for idx < len(tokens) && strings.HasPrefix(tokens[idx], "-") {
+				if tokens[idx] == "-k" || tokens[idx] == "-s" || tokens[idx] == "--kill-after" || tokens[idx] == "--signal" {
+					idx += 2
+				} else {
+					idx++
+				}
+			}
+			if idx+1 < len(tokens) {
+				cmdName = tokens[idx+1]
+				if slash := strings.LastIndex(cmdName, "/"); slash >= 0 {
+					cmdName = cmdName[slash+1:]
+				}
+			}
+		}
+		if slowScanBaseCommands[cmdName] && eff < minSlowScanTimeout {
+			eff = minSlowScanTimeout
+		}
+	}
+	return eff
+}
+
+// BuildBudgetAlert emits tiered convergence guidance at 50%, 80%, and <=3 remaining calls.
+func BuildBudgetAlert(usedCalls, maxCalls int) string {
+	if maxCalls <= 0 {
+		return ""
+	}
+	rem := maxCalls - usedCalls
+	if rem < 0 {
+		rem = 0
+	}
+	if rem <= 3 {
+		return fmt.Sprintf("步数预算即将耗尽（剩余 %d/%d），请立即收尾总结当前证据与下一步候选方向。", rem, maxCalls)
+	}
+	if maxCalls >= 10 {
+		highMark := int(float64(maxCalls) * 0.8)
+		if highMark < 1 {
+			highMark = 1
+		}
+		midMark := int(float64(maxCalls) * 0.5)
+		if midMark < 1 {
+			midMark = 1
+		}
+		if usedCalls == highMark {
+			return fmt.Sprintf("高水位收敛提醒：已执行 %d/%d 条只读命令（80%%）。如已定位根因请立即输出报告；若仍无突破请停止发散并汇总候选方向。", usedCalls, maxCalls)
+		}
+		if usedCalls == midMark {
+			return fmt.Sprintf("中段收敛提醒：已执行 %d/%d 条只读命令（50%%）。请自查是否已拿到可闭环证据；如已拿到请及时收尾，避免过度排查。", usedCalls, maxCalls)
+		}
+	}
+	return ""
+}
+
 func (c *Client) Execute(ctx context.Context, command, node string, hops []string, rawOutput bool) (ExecuteResult, error) {
 	if node == "" {
 		node = "direct"
@@ -251,7 +331,8 @@ func (c *Client) Execute(ctx context.Context, command, node string, hops []strin
 	sess.Stdout = &stdoutBuf
 	sess.Stderr = &stderrBuf
 
-	cmdCtx, cancel := context.WithTimeout(ctx, c.opts.CommandTimeout)
+	effTimeout := EffectiveCommandTimeout(validated, c.opts.CommandTimeout)
+	cmdCtx, cancel := context.WithTimeout(ctx, effTimeout)
 	defer cancel()
 
 	doneCh := make(chan error, 1)
@@ -263,7 +344,7 @@ func (c *Client) Execute(ctx context.Context, command, node string, hops []strin
 	select {
 	case <-cmdCtx.Done():
 		_ = sess.Close()
-		runErr = fmt.Errorf("命令执行超时（>%s）", c.opts.CommandTimeout)
+		runErr = fmt.Errorf("命令执行超时（>%s）", effTimeout)
 	case runErr = <-doneCh:
 	}
 
@@ -316,10 +397,7 @@ func (c *Client) Execute(ctx context.Context, command, node string, hops []strin
 	if c.opts.MaxCalls > 0 && c.opts.AuditStatus != "PREFLIGHT" {
 		res.UsedCalls = usedCalls + 1
 		res.MaxCalls = c.opts.MaxCalls
-		rem := c.opts.MaxCalls - res.UsedCalls
-		if rem <= 5 {
-			res.BudgetAlert = fmt.Sprintf("步数预算即将耗尽（剩余 %d/%d），请尽快收敛并输出报告。", rem, c.opts.MaxCalls)
-		}
+		res.BudgetAlert = BuildBudgetAlert(res.UsedCalls, c.opts.MaxCalls)
 	}
 	return res, nil
 }

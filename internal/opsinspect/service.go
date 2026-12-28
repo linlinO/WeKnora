@@ -51,6 +51,7 @@ type PrepareResult struct {
 	Reply           string
 	RedactedContent string
 	TurnCtx         *TurnContext
+	FileAttachment  *OpsFileAttachment
 }
 
 // KBConflictInput is submitted by the ops_report_kb_conflict tool when live SSH evidence
@@ -542,6 +543,44 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 			}
 			return &PrepareResult{Handled: true, Reply: report}, nil
 
+		case "download_doc":
+			inc, err := s.GetContext(ctx, req.TenantID, chatKey)
+			if err != nil {
+				return nil, err
+			}
+			if inc == nil || !inc.HasDirectoryKeys() {
+				return &PrepareResult{Handled: true, Reply: "当前群尚未绑定 ONES 工单或暂无可导出的排查报告。"}, nil
+			}
+			pKey, sKey := inc.WorkspaceDirKeys()
+			report, err := s.fs.ReadLatestReport(pKey, sKey)
+			if err != nil || strings.TrimSpace(report) == "" {
+				return &PrepareResult{Handled: true, Reply: fmt.Sprintf("工单 `%s / %s` 暂无已落盘的完整排查报告，请先发起一次排查。", inc.ProjectName, inc.SessionDisplayName())}, nil
+			}
+			format := strings.ToLower(strings.TrimSpace(cmd.Arg))
+			if format != "md" {
+				format = "docx"
+			}
+			baseName := fmt.Sprintf("%s_%s_report", nonEmpty(SafeSlug(pKey), "ops"), nonEmpty(SafeSlug(sKey), "latest"))
+			var data []byte
+			fileName := baseName + ".md"
+			if format == "docx" {
+				fileName = baseName + ".docx"
+				data, err = ExportMarkdownToDocx(report)
+				if err != nil {
+					return &PrepareResult{Handled: true, Reply: fmt.Sprintf("导出 Word 文档失败：%v\n可改发 **`下载文档 md`** 获取 Markdown 原文。", err)}, nil
+				}
+			} else {
+				data = []byte(report)
+			}
+			return &PrepareResult{
+				Handled: true,
+				Reply:   fmt.Sprintf("✅ 离线完整报告 **`%s`** 已发送到当前对话，请直接点击预览或下载。", fileName),
+				FileAttachment: &OpsFileAttachment{
+					FileName: fileName,
+					Data:     data,
+				},
+			}, nil
+
 		case "review":
 			inc, err := s.GetContext(ctx, req.TenantID, chatKey)
 			if err != nil {
@@ -728,6 +767,7 @@ func (s *Service) PrepareIMTurn(ctx context.Context, req PrepareRequest) (*Prepa
 		TraceID:         traceID,
 		KnowledgeBaseID: req.KnowledgeBaseID,
 		Context:         inc,
+		StartedAt:       time.Now(),
 	}
 	return &PrepareResult{
 		Handled:         false,
@@ -990,6 +1030,12 @@ func (s *Service) buildTargetSpec(ctx context.Context, tc *TurnContext, exec Rem
 		}
 		return 0
 	}
+	var deviceOrPoint string
+	var extraNotes []string
+	if tc != nil && tc.Context != nil {
+		deviceOrPoint = tc.Context.DeviceOrPoint
+		extraNotes = append([]string(nil), tc.Context.ExtraNotes...)
+	}
 	return TargetSpec{
 		Endpoint:         endpoint,
 		Username:         user,
@@ -998,6 +1044,8 @@ func (s *Service) buildTargetSpec(ctx context.Context, tc *TurnContext, exec Rem
 		DefaultPort:      port,
 		DeployMode:       deployMode,
 		Modules:          modules,
+		DeviceOrPoint:    deviceOrPoint,
+		ExtraNotes:       extraNotes,
 		AllowedTargets:   allowed,
 		CommandPolicy:    s.loadCommandPolicy(ctx, tc.TenantID),
 		MaxCalls:         maxCalls,

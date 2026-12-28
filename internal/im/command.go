@@ -19,14 +19,18 @@ const (
 	ActionClear
 	// ActionStop cancels the in-flight QA request for this user+chat.
 	ActionStop
+	// ActionHint injects a non-interrupting clue into the running agent turn via SteerSink.
+	ActionHint
 )
 
 // CommandResult is the output produced by a Command.Execute call.
 type CommandResult struct {
 	// Content is the Markdown reply sent back to the user.
 	Content string
-	// Action requests a service-level side effect (reset, clear, …).
+	// Action requests a service-level side effect (reset, clear, stop, hint).
 	Action CommandAction
+	// HintText carries the non-interrupting guidance text when Action == ActionHint.
+	HintText string
 }
 
 // CommandContext carries all runtime data a command needs during execution.

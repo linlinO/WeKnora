@@ -6,6 +6,7 @@ import (
 	"net"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -48,14 +49,16 @@ var forbiddenShellPatterns = []forbiddenPattern{
 
 var allowedBaseCommands = map[string]bool{
 	"cat": true, "head": true, "tail": true, "grep": true, "egrep": true, "fgrep": true,
-	"zgrep": true, "zcat": true, "ls": true, "stat": true, "file": true, "wc": true,
+	"zgrep": true, "zcat": true, "xzcat": true, "bzcat": true, "tar": true, "unzip": true, "gzip": true,
+	"ls": true, "stat": true, "file": true, "wc": true,
 	"du": true, "find": true, "readlink": true, "realpath": true, "md5sum": true, "sha256sum": true,
 	"awk": true, "sed": true, "cut": true, "sort": true, "uniq": true, "tr": true, "strings": true,
+	"jq": true, "diff": true,
 	"ps": true, "top": true, "uptime": true, "free": true, "df": true, "ss": true, "netstat": true,
 	"ip": true, "ifconfig": true, "route": true, "lsof": true, "hostname": true, "uname": true,
 	"date": true, "timedatectl": true, "who": true, "w": true, "last": true, "dmesg": true,
 	"lsblk": true, "mount": true, "env": true, "printenv": true, "id": true, "pwd": true,
-	"which": true, "whereis": true,
+	"which": true, "whereis": true, "ping": true, "timeout": true,
 	"systemctl": true, "service": true, "journalctl": true, "docker": true, "crictl": true,
 	"kubectl": true, "supervisorctl": true,
 	"curl": true, "redis-cli": true, "mysql": true,
@@ -68,10 +71,12 @@ var (
 	allowedSupervisorctlSubcmds = map[string]bool{"status": true, "pid": true, "tail": true}
 	forbiddenFindArgs           = map[string]bool{"-delete": true, "-exec": true, "-execdir": true, "-ok": true, "-okdir": true, "-fls": true, "-fprint": true, "-fprint0": true, "-fprintf": true}
 	forbiddenCurlFlags          = map[string]bool{"-o": true, "--output": true, "-O": true, "--remote-name": true, "-d": true, "--data": true, "--data-raw": true, "--data-binary": true, "--data-urlencode": true, "-F": true, "--form": true, "-T": true, "--upload-file": true}
-	allowedRedisCmds = map[string]bool{"get": true, "mget": true, "hget": true, "hgetall": true, "hmget": true, "hkeys": true, "hlen": true, "lrange": true, "llen": true, "smembers": true, "scard": true, "sismember": true, "zrange": true, "zrevrange": true, "zcard": true, "zscore": true, "type": true, "ttl": true, "pttl": true, "exists": true, "dbsize": true, "info": true, "scan": true, "hscan": true, "sscan": true, "zscan": true, "keys": true, "ping": true, "time": true}
+	allowedRedisCmds            = map[string]bool{"get": true, "mget": true, "hget": true, "hgetall": true, "hmget": true, "hkeys": true, "hlen": true, "lrange": true, "llen": true, "smembers": true, "scard": true, "sismember": true, "zrange": true, "zrevrange": true, "zcard": true, "zscore": true, "type": true, "ttl": true, "pttl": true, "exists": true, "dbsize": true, "info": true, "scan": true, "hscan": true, "sscan": true, "zscan": true, "keys": true, "ping": true, "time": true}
 
 	validCmdNameRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	validSubcmdNameRe = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._=-]{0,63}$`)
+	validTimeoutDurRe = regexp.MustCompile(`^(\d+(?:\.\d+)?)s?$`)
+	alphaOnlyRe       = regexp.MustCompile(`^[A-Za-z]+$`)
 
 	// Built-in commands that carry dedicated read-only argument/subcommand validation
 	// and must never be downgraded to unrestricted execution via ExtraRules.
@@ -79,6 +84,7 @@ var (
 		"sed": true, "awk": true, "find": true, "mount": true,
 		"systemctl": true, "service": true, "docker": true, "crictl": true,
 		"kubectl": true, "supervisorctl": true, "curl": true, "redis-cli": true, "mysql": true,
+		"tar": true, "unzip": true, "gzip": true, "ping": true, "timeout": true,
 	}
 
 	// Immutable hard denylist: destructive, mutating, shell/interpreter, or privilege-escalation
@@ -87,7 +93,7 @@ var (
 		"rm": true, "rmdir": true, "mv": true, "cp": true, "dd": true, "mkfs": true,
 		"fdisk": true, "parted": true, "shred": true, "truncate": true, "touch": true,
 		"mkdir": true, "ln": true, "unlink": true, "chmod": true, "chown": true, "chgrp": true,
-		"chattr": true, "install": true, "tar": true, "unzip": true, "gzip": true, "gunzip": true,
+		"chattr": true, "install": true,
 		"rsync": true, "scp": true, "sftp": true, "ftp": true, "wget": true,
 		"kill": true, "killall": true, "pkill": true, "reboot": true, "shutdown": true,
 		"poweroff": true, "halt": true, "init": true, "telinit": true,
@@ -168,12 +174,12 @@ func BuiltinWhitelistMetadata() BuiltinWhitelistInfo {
 		{
 			Key:      "files_logs",
 			Label:    "文件与日志查看",
-			Commands: []string{"cat", "head", "tail", "grep", "egrep", "fgrep", "zgrep", "zcat", "ls", "stat", "file", "wc", "du", "find", "readlink", "realpath", "md5sum", "sha256sum", "awk", "sed", "cut", "sort", "uniq", "tr", "strings"},
+			Commands: []string{"cat", "head", "tail", "grep", "egrep", "fgrep", "zgrep", "zcat", "xzcat", "bzcat", "tar", "unzip", "gzip", "ls", "stat", "file", "wc", "du", "find", "readlink", "realpath", "md5sum", "sha256sum", "awk", "sed", "cut", "sort", "uniq", "tr", "strings", "jq", "diff"},
 		},
 		{
 			Key:      "system_network",
 			Label:    "进程、资源与网络",
-			Commands: []string{"ps", "top", "uptime", "free", "df", "ss", "netstat", "ip", "ifconfig", "route", "lsof", "hostname", "uname", "date", "timedatectl", "who", "w", "last", "dmesg", "lsblk", "mount", "env", "printenv", "id", "pwd", "which", "whereis"},
+			Commands: []string{"ps", "top", "uptime", "free", "df", "ss", "netstat", "ip", "ifconfig", "route", "lsof", "hostname", "uname", "date", "timedatectl", "who", "w", "last", "dmesg", "lsblk", "mount", "env", "printenv", "id", "pwd", "which", "whereis", "ping", "timeout"},
 		},
 		{
 			Key:      "service_container",
@@ -196,6 +202,11 @@ func BuiltinWhitelistMetadata() BuiltinWhitelistInfo {
 		"curl":          {"仅 GET/HEAD/OPTIONS，禁止 -o/-O/-d/-F/-T"},
 		"redis-cli":     {"仅 GET/HGET/LRANGE/INFO/SCAN/KEYS/PING 等只读命令"},
 		"mysql":         {"仅 -e 单条 SELECT/SHOW/DESCRIBE/EXPLAIN"},
+		"tar":           {"仅 -t/--list 列目录或 -xO/--to-stdout 解压到标准输出，禁止写盘及危险参数"},
+		"unzip":         {"仅 -l/-v/-p/-c/-t/-Z 只读模式，禁止 -d 解压落盘"},
+		"gzip":          {"仅 -l/-t 或 -dc 解压到标准输出，不修改原文件"},
+		"ping":          {"必须指定 -c 1~20，禁止 -f/--flood"},
+		"timeout":       {"时长 1~300s，禁止嵌套 timeout，内层命令继续走只读白名单校验"},
 	}
 
 	immutableSyntax := make([]string, 0, len(forbiddenShellPatterns))
@@ -207,7 +218,6 @@ func BuiltinWhitelistMetadata() BuiltinWhitelistInfo {
 		{Rule: "monit:summary,status,procmatch", Label: "Monit 进程状态只读查看"},
 		{Rule: "gs_om:status", Label: "openGauss / GBase8c 集群状态"},
 		{Rule: "gs_ctl:query", Label: "openGauss / GBase8c 实例查询"},
-		{Rule: "ping", Label: "网络连通性探测"},
 		{Rule: "ethtool", Label: "网卡链路与速率查看"},
 		{Rule: "iostat", Label: "磁盘 I/O 统计"},
 		{Rule: "vmstat", Label: "系统内存与 CPU 统计"},
@@ -533,6 +543,10 @@ func validateSingleSegment(segment string, policy *ParsedCommandPolicy) error {
 	if err != nil {
 		return &ReadOnlyError{Reason: fmt.Sprintf("命令语法无法解析，已拒绝执行: %v", err)}
 	}
+	return validateSingleTokens(tokens, policy, 0)
+}
+
+func validateSingleTokens(tokens []string, policy *ParsedCommandPolicy, depth int) error {
 	if len(tokens) == 0 {
 		return &ReadOnlyError{Reason: "禁止空管道段"}
 	}
@@ -677,8 +691,222 @@ func validateSingleSegment(segment string, policy *ParsedCommandPolicy) error {
 		if mysqlForbiddenRe.MatchString(sql) {
 			return &ReadOnlyError{Reason: "mysql 查询包含写操作关键字，已拒绝"}
 		}
+	case "tar":
+		return validateTarArgs(args)
+	case "unzip":
+		return validateUnzipArgs(args)
+	case "gzip":
+		return validateGzipArgs(args)
+	case "ping":
+		return validatePingArgs(args)
+	case "timeout":
+		return validateTimeoutArgs(args, policy, depth)
 	}
 	return nil
+}
+
+func extractTarShortFlags(args []string) map[rune]bool {
+	flags := map[rune]bool{}
+	for idx, a := range args {
+		if a == "--" {
+			break
+		}
+		if strings.HasPrefix(a, "--") {
+			continue
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			for _, ch := range a[1:] {
+				flags[ch] = true
+				if ch == 'f' || ch == 'C' || ch == 'T' || ch == 'X' {
+					break
+				}
+			}
+		} else if idx == 0 && alphaOnlyRe.MatchString(a) {
+			for _, ch := range a {
+				flags[ch] = true
+				if ch == 'f' || ch == 'C' || ch == 'T' || ch == 'X' {
+					break
+				}
+			}
+		}
+	}
+	return flags
+}
+
+func validateTarArgs(args []string) error {
+	if len(args) == 0 {
+		return &ReadOnlyError{Reason: "tar 缺少参数，仅允许 -t（列出目录）或 -xO（解压到标准输出）只读模式"}
+	}
+	forbiddenLong := []string{
+		"--create", "--append", "--update", "--delete", "--concatenate", "--catenate",
+		"--to-command", "--checkpoint-action", "--checkpoint", "--rsh-command",
+		"--use-compress-program", "--remove-files",
+	}
+	hasList := false
+	hasExtract := false
+	toStdout := false
+	for _, a := range args {
+		low := strings.ToLower(a)
+		for _, fl := range forbiddenLong {
+			if low == fl || strings.HasPrefix(low, fl+"=") {
+				return &ReadOnlyError{Reason: fmt.Sprintf("tar 禁止写盘或命令执行参数 `%s`", a)}
+			}
+		}
+		switch a {
+		case "--list":
+			hasList = true
+		case "--extract", "--get":
+			hasExtract = true
+		case "--to-stdout":
+			toStdout = true
+		}
+	}
+	shortFlags := extractTarShortFlags(args)
+	for _, bad := range []rune{'c', 'r', 'u', 'A', 'I'} {
+		if shortFlags[bad] {
+			return &ReadOnlyError{Reason: "tar 禁止创建/追加/更新归档或自定义压缩程序（-c/-r/-u/-A/-I）"}
+		}
+	}
+	if shortFlags['t'] {
+		hasList = true
+	}
+	if shortFlags['x'] {
+		hasExtract = true
+	}
+	if shortFlags['O'] {
+		toStdout = true
+	}
+	if hasList && !hasExtract {
+		return nil
+	}
+	if hasExtract && toStdout {
+		return nil
+	}
+	if hasExtract && !toStdout {
+		return &ReadOnlyError{Reason: "tar 解压禁止直接写盘，请加上 -O / --to-stdout 输出到标准输出"}
+	}
+	return &ReadOnlyError{Reason: "tar 仅允许只读列目录（-t/--list）或解压到标准输出（-xO/--to-stdout）"}
+}
+
+func validateUnzipArgs(args []string) error {
+	if len(args) == 0 {
+		return &ReadOnlyError{Reason: "unzip 仅允许只读模式（-l 列目录 / -p 解压到标准输出 / -t 校验）"}
+	}
+	hasReadonly := false
+	for _, a := range args {
+		if a == "-d" || strings.HasPrefix(a, "-d") {
+			return &ReadOnlyError{Reason: "unzip 禁止 -d 解压落盘"}
+		}
+		switch a {
+		case "-l", "-v", "-p", "-c", "-t", "-Z":
+			hasReadonly = true
+		}
+	}
+	if !hasReadonly {
+		return &ReadOnlyError{Reason: "unzip 禁止直接解压落盘，仅允许 -l/-v/-p/-c/-t/-Z 只读模式"}
+	}
+	return nil
+}
+
+func validateGzipArgs(args []string) error {
+	shortFlags := map[rune]bool{}
+	hasList := false
+	hasTest := false
+	hasDecompress := false
+	hasStdout := false
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+			for _, ch := range a[1:] {
+				shortFlags[ch] = true
+			}
+			continue
+		}
+		switch a {
+		case "--list":
+			hasList = true
+		case "--test":
+			hasTest = true
+		case "--decompress", "--uncompress":
+			hasDecompress = true
+		case "--stdout", "--to-stdout":
+			hasStdout = true
+		}
+	}
+	if shortFlags['l'] || hasList || shortFlags['t'] || hasTest {
+		return nil
+	}
+	if (shortFlags['d'] || hasDecompress) && (shortFlags['c'] || hasStdout) {
+		return nil
+	}
+	return &ReadOnlyError{Reason: "gzip 仅允许 -l（列表）、-t（测试）或 -dc（解压到标准输出，不修改原文件）"}
+}
+
+func validatePingArgs(args []string) error {
+	count := -1
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-f" || a == "--flood" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'f')) {
+			return &ReadOnlyError{Reason: "ping 禁止 flood 模式 (-f/--flood)"}
+		}
+		if a == "-c" && i+1 < len(args) {
+			n, err := strconv.Atoi(args[i+1])
+			if err != nil {
+				return &ReadOnlyError{Reason: fmt.Sprintf("ping -c 次数非法：`%s`", args[i+1])}
+			}
+			count = n
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-c") && len(a) > 2 {
+			n, err := strconv.Atoi(a[2:])
+			if err != nil {
+				return &ReadOnlyError{Reason: fmt.Sprintf("ping -c 次数非法：`%s`", a[2:])}
+			}
+			count = n
+		}
+	}
+	if count < 0 {
+		return &ReadOnlyError{Reason: "ping 必须指定 -c <次数>（1~20），禁止无限运行"}
+	}
+	if count < 1 || count > 20 {
+		return &ReadOnlyError{Reason: fmt.Sprintf("ping -c 次数必须在 1~20 之间（当前 %d）", count)}
+	}
+	return nil
+}
+
+func validateTimeoutArgs(args []string, policy *ParsedCommandPolicy, depth int) error {
+	if depth > 0 {
+		return &ReadOnlyError{Reason: "禁止嵌套使用 timeout"}
+	}
+	idx := 0
+	for idx < len(args) && strings.HasPrefix(args[idx], "-") {
+		if args[idx] == "-k" || args[idx] == "-s" || args[idx] == "--kill-after" || args[idx] == "--signal" {
+			idx += 2
+		} else {
+			idx++
+		}
+	}
+	if idx+1 >= len(args) {
+		return &ReadOnlyError{Reason: "timeout 用法错误，期望：`timeout <秒数> <只读命令>`"}
+	}
+	durStr := args[idx]
+	m := validTimeoutDurRe.FindStringSubmatch(durStr)
+	if len(m) < 2 {
+		return &ReadOnlyError{Reason: fmt.Sprintf("timeout 时长非法：`%s`（必须在 1~300 秒内）", durStr)}
+	}
+	durVal, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || durVal <= 0 || durVal > 300 {
+		return &ReadOnlyError{Reason: fmt.Sprintf("timeout 时长必须在 1~300 秒内（当前 `%s`）", durStr)}
+	}
+	subTokens := args[idx+1:]
+	subName := subTokens[0]
+	if slash := strings.LastIndex(subName, "/"); slash >= 0 {
+		subName = subName[slash+1:]
+	}
+	if subName == "timeout" {
+		return &ReadOnlyError{Reason: "禁止嵌套使用 timeout"}
+	}
+	return validateSingleTokens(subTokens, policy, depth+1)
 }
 
 func firstPositional(args []string) string {
