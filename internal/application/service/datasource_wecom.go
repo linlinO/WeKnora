@@ -66,7 +66,14 @@ func (r *wecomSyncRun) Emit(ctx context.Context, item types.FetchedItem) error {
 		return err
 	}
 	row = r.result.Items[index]
-	if msg := item.Metadata["error"]; msg != "" {
+	if item.Metadata["unchanged_by_cursor"] == "true" {
+		row.Action = "unchanged"
+		row.Status = "unchanged"
+		if existing, findErr := r.svc.knowledgeService.GetRepository().FindByDataSourceExternalID(ctx, r.ds.TenantID, r.ds.KnowledgeBaseID, r.ds.ID, item.ExternalID); findErr == nil && existing != nil {
+			row.KnowledgeID = existing.ID
+		}
+		r.result.Skipped++
+	} else if msg := item.Metadata["error"]; msg != "" {
 		r.fail(&row, errors.New(msg))
 	} else if len(item.Content) == 0 {
 		r.fail(&row, errors.New("报告正文为空"))
@@ -215,7 +222,11 @@ func (s *DataSourceService) processWecomSync(ctx context.Context, connector data
 		if !ok {
 			err = errors.New("微盘连接不支持流式同步")
 		} else {
-			next, err = stream.FetchStream(ctx, cfg, nil, run)
+			var startCursor *types.SyncCursor
+			if !payload.ForceFull {
+				startCursor, _ = ds.ParseSyncCursor()
+			}
+			next, err = stream.FetchStream(ctx, cfg, startCursor, run)
 		}
 	}
 	// Reports already accepted by the parser still need their outcome checked,
@@ -246,8 +257,10 @@ func (s *DataSourceService) processWecomSync(ctx context.Context, connector data
 		}
 	}
 	result.Stage = "finished"
-	if status == types.SyncLogStatusSuccess {
-		ds.LastSyncAt = timePtr(time.Now().UTC())
+	if status == types.SyncLogStatusSuccess || status == types.SyncLogStatusPartial {
+		if status == types.SyncLogStatusSuccess {
+			ds.LastSyncAt = timePtr(time.Now().UTC())
+		}
 		if next != nil {
 			ds.LastSyncCursor, _ = next.ToJSON()
 		}

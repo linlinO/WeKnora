@@ -43,11 +43,21 @@ export interface SyncDeletedItem {
   title?: string
 }
 
+export interface SyncDocumentResult {
+  external_id: string
+  title: string
+  path: string
+  knowledge_id?: string
+  action: string
+  status: string
+  error?: string
+}
+
 export interface SyncResultDetail {
-	 discovery?: { queries: number; found: number; matched: number; recovered: number; unlocated: number; lookup_limit_reached: boolean; complete: boolean; keywords: string[] | null }
+  discovery?: { queries: number; found: number; matched: number; recovered: number; unlocated: number; lookup_limit_reached: boolean; complete: boolean; keywords: string[] | null }
   trigger?: string
   stage?: string
-  items?: { external_id: string; title: string; path: string; knowledge_id?: string; action: string; status: string; error?: string }[]
+  items?: SyncDocumentResult[]
   total?: number
   created?: number
   updated?: number

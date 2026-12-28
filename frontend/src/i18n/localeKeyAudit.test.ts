@@ -325,6 +325,10 @@ test('WeCom Drive setup, resource types and source labels survive locale pruning
   const keys = [
     'datasource.connector.wecom_drive', 'datasource.connectorDesc.wecom_drive', 'knowledgeBase.channelWecomDrive',
     'datasource.syncError.wecom_drive_file_too_large',
+    'datasource.syncError.wecom_drive_doc_not_joined',
+    'datasource.syncError.wecom_drive_daily_limit_exceeded',
+    'datasource.syncError.wecom_drive_auth_expired',
+    'datasource.syncError.wecom_drive_rate_limited',
     ...['botId', 'botSecret', 'setup', 'authorization', 'permissionsGuide', 'replaceHint', 'scopeHint',
       'searchPlaceholder', 'search', 'spaces', 'space', 'folder', 'doc', 'sheet', 'smartsheet',
       'selectionRequired', 'syncHint'].map(key => `datasource.wecomDrive.${key}`),

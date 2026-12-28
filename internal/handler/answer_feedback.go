@@ -225,9 +225,11 @@ func (h *AnswerFeedbackHandler) Detail(c *gin.Context) {
 	}
 	var message types.Message
 	// Join the owning session to avoid trusting client-provided message IDs.
-	h.db.WithContext(ctx).Model(&types.Message{}).Select("messages.knowledge_references").Joins("JOIN sessions ON sessions.id = messages.session_id").
+	h.db.WithContext(ctx).Model(&types.Message{}).Select("messages.knowledge_references, messages.agent_steps").Joins("JOIN sessions ON sessions.id = messages.session_id").
 		Where("messages.id = ? AND messages.session_id = ? AND sessions.tenant_id = ?", row.MessageID, row.SessionID, caller.TenantID).Find(&message)
-	c.JSON(http.StatusOK, gin.H{"data": row, "proposal": proposalData, "regression": run, "references": message.KnowledgeReferences})
+	resolvedRefs := resolveMessageReferences(message)
+	refDocs := h.buildFeedbackReferenceDocs(ctx, caller.TenantID, resolvedRefs)
+	c.JSON(http.StatusOK, gin.H{"data": row, "proposal": proposalData, "regression": run, "references": resolvedRefs, "reference_docs": refDocs})
 }
 
 type answerFeedbackReviewRequest struct {

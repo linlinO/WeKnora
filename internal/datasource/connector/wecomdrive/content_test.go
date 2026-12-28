@@ -1,10 +1,12 @@
 package wecomdrive
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -152,6 +154,97 @@ func TestDriveContentLimitsAndEncodings(t *testing.T) {
 	require.Len(t, cur.ConnectorCursor, 3)
 }
 
+func TestWecomDriveClassifiesKnownAPIErrors(t *testing.T) {
+	c := mockDrive(t, func(endpoint string, p map[string]any) any {
+		switch endpoint {
+		case "/disk/files/get":
+			id, _ := p["file_id"].(string)
+			return map[string]any{"file": diskItem{ID: id, Type: "word", Name: id, DocID: "w3_" + id}}
+		case "/doc/contents/get":
+			switch p["docid"] {
+			case "w3_notjoined":
+				return map[string]any{"error": map[string]any{"code": 640008, "message": "not joined"}}
+			case "w3_dailylimit":
+				return map[string]any{"error": map[string]any{"code": 640459, "message": "daily limit"}}
+			case "w3_authexpired":
+				return map[string]any{"error": map[string]any{"code": 850003, "message": "auth expired"}}
+			}
+		}
+		t.Fatalf("unexpected request %s %v", endpoint, p)
+		return nil
+	})
+	items, _, err := c.FetchIncremental(t.Context(), config("doc:notjoined", "doc:authexpired", "doc:dailylimit"), nil)
+	require.NoError(t, err)
+	require.Len(t, items, 3)
+	require.Equal(t, "wecom_drive_doc_not_joined", items[0].Metadata["error_reason_code"])
+	require.Contains(t, items[0].Metadata["error_reason"], "640008")
+	require.Equal(t, "wecom_drive_auth_expired", items[1].Metadata["error_reason_code"])
+	require.Contains(t, items[1].Metadata["error_reason"], "850003")
+	require.Equal(t, "wecom_drive_daily_limit_exceeded", items[2].Metadata["error_reason_code"])
+	require.Contains(t, items[2].Metadata["error_reason"], "640459")
+}
+
+func TestOnlineDocSkipsByUpdateTimeAndShortCircuitsOnDailyQuota(t *testing.T) {
+	docCalls := 0
+	fileDownloads := 0
+	updated := "2026-12-24 00:01:00"
+	c := mockDrive(t, func(endpoint string, p map[string]any) any {
+		switch endpoint {
+		case "/disk/files/list":
+			return map[string]any{"files": []diskItem{
+				{ID: "d1", Type: "word", FolderID: "f1", Name: "Doc1", DocID: "w3_d1", Updated: updated},
+				{ID: "d2", Type: "word", FolderID: "f1", Name: "Doc2", DocID: "w3_d2", Updated: "2026-12-24 00:02:00"},
+				{ID: "d3", Type: "word", FolderID: "f1", Name: "Doc3", DocID: "w3_d3", Updated: "2026-12-24 00:03:00"},
+				{ID: "p1", Type: "file", FolderID: "f1", Name: "Manual.pdf", Size: 4, Updated: "2026-12-24 00:04:00"},
+			}}
+		case "/doc/contents/get":
+			docCalls++
+			switch p["docid"] {
+			case "w3_d1":
+				return map[string]any{"content": "doc1-body-" + updated}
+			case "w3_d2":
+				return map[string]any{"error": map[string]any{"code": 640459, "message": "daily limit"}}
+			default:
+				t.Fatalf("must short-circuit %v after 640459", p["docid"])
+			}
+		case "/disk/files/download":
+			fileDownloads++
+			return map[string]any{"file_content": "%PDF", "size": 4}
+		}
+		t.Fatalf("unexpected endpoint %s %v", endpoint, p)
+		return nil
+	})
+	cfg := config("folder:f1")
+
+	// Round 1: d1 succeeds, d2 hits 640459, d3 short-circuits with 0 API calls, p1 still downloads.
+	items, cur, err := c.FetchIncremental(t.Context(), cfg, nil)
+	require.NoError(t, err)
+	require.Len(t, items, 4)
+	require.Equal(t, 2, docCalls, "only d1 and d2 should hit /doc/contents/get; d3 must short-circuit")
+	require.Equal(t, 1, fileDownloads, "uploaded PDF must still download after online-doc 640459")
+	require.Equal(t, "wecom_drive_daily_limit_exceeded", items[1].Metadata["error_reason_code"])
+	require.Equal(t, "wecom_drive_daily_limit_exceeded", items[2].Metadata["error_reason_code"])
+	require.Equal(t, "%PDF", string(items[3].Content))
+
+	// Round 2 (same update_time): d1 and p1 are skipped via cursor without calling /doc/contents/get or /disk/files/download.
+	docCalls = 0
+	fileDownloads = 0
+	items2, cur2, err := c.FetchIncremental(t.Context(), cfg, cur)
+	require.NoError(t, err)
+	require.Len(t, items2, 2, "only previously failed d2 and d3 should be retried")
+	require.Equal(t, 1, docCalls, "d1 must be skipped; only d2 hits API before short-circuiting d3")
+	require.Equal(t, 0, fileDownloads)
+
+	// Round 3 (d1 updated): d1 re-fetches because update_time changed.
+	updated = "2026-12-24 10:00:00"
+	docCalls = 0
+	items3, _, err := c.FetchIncremental(t.Context(), cfg, cur2)
+	require.NoError(t, err)
+	require.Len(t, items3, 3)
+	require.Equal(t, "doc1-body-2026-12-24 10:00:00", string(items3[0].Content))
+	require.Equal(t, 2, docCalls)
+}
+
 func TestEmptyWorkbookKeepsPreviousContent(t *testing.T) {
 	for _, kind := range []string{"sheet", "smartsheet"} {
 		t.Run(kind, func(t *testing.T) {
@@ -222,4 +315,134 @@ func TestDriveTruncatedDownloadRemainsRetryable(t *testing.T) {
 	require.Len(t, items, 1)
 	require.Equal(t, "a,b\n", string(items[0].Content))
 	require.Contains(t, cursor.ConnectorCursor, "file:a")
+}
+
+func TestSeedBaselineCursorMetadataOnlyAndSubsequentIncrementalSkip(t *testing.T) {
+	docUpdated := "2026-12-20 10:00:00"
+	includeNewDoc := false
+	contentCalls := 0
+	c := mockDrive(t, func(endpoint string, p map[string]any) any {
+		switch endpoint {
+		case "/disk/files/list":
+			switch p["folder_id"] {
+			case "sp1":
+				return map[string]any{"files": []diskItem{
+					{ID: "sub1", Type: "folder", FolderID: "sp1", Name: "手册"},
+					{ID: "d1", Type: "word", FolderID: "sp1", Name: "安装指南", DocID: "w3_d1", Updated: docUpdated},
+					{ID: "p1", Type: "file", FolderID: "sp1", Name: "架构图.pdf", Size: 128, Updated: "2026-12-19 09:00:00"},
+				}}
+			case "sub1":
+				files := []diskItem{
+					{ID: "s1", Type: "sheet", FolderID: "sub1", Name: "排班表", DocID: "w3_s1", Updated: "2026-12-18 08:00:00"},
+					{ID: "notime", Type: "word", FolderID: "sub1", Name: "旧文档", DocID: "w3_old"},
+				}
+				if includeNewDoc {
+					files = append(files, diskItem{
+						ID: "d_new", Type: "word", FolderID: "sub1", Name: "新增文档", DocID: "w3_new", Updated: "2026-12-25 15:00:00",
+					})
+				}
+				return map[string]any{"files": files}
+			}
+		case "/disk/files/get":
+			require.Equal(t, "leaf1", p["file_id"])
+			return map[string]any{"file": diskItem{
+				ID: "leaf1", Type: "word", Name: "单独文档", DocID: "w3_leaf1", Updated: "2026-12-21 11:00:00",
+			}}
+		case "/doc/contents/get":
+			contentCalls++
+			return map[string]any{"content": "body-" + p["docid"].(string)}
+		case "/sheet/get", "/smartsheet/get", "/disk/files/download":
+			t.Fatalf("unexpected content fetch %s during seeded incremental check", endpoint)
+		}
+		t.Fatalf("unexpected endpoint %s %v", endpoint, p)
+		return nil
+	})
+	cfg := config("space:sp1", "doc:leaf1")
+	cfg.Settings = map[string]any{
+		"wecom_names": map[string]any{
+			"space:sp1": map[string]any{"name": "共享空间"},
+		},
+	}
+
+	// Seed with an existing cursor entry for the doc lacking update_time, plus a stale key.
+	old := &types.SyncCursor{
+		LastSchemaHash: fmt.Sprintf("%x", sha256.Sum256([]byte("bot"))),
+		ConnectorCursor: map[string]any{
+			"doc:notime": "existing-content-hash",
+			"doc:stale":  "stale-hash",
+		},
+	}
+
+	seeded, summary, err := c.SeedBaselineCursor(t.Context(), cfg, old)
+	require.NoError(t, err)
+	require.Equal(t, 0, contentCalls, "SeedBaselineCursor must never call content APIs")
+	require.Equal(t, 2, summary.DirectoriesVisited)
+	require.Equal(t, 5, summary.TotalFiles)
+	require.Equal(t, 4, summary.OnlineDocs)
+	require.Equal(t, 1, summary.UploadedFiles)
+	require.Equal(t, 4, summary.Seeded)
+	require.Equal(t, 1, summary.PreservedWithoutTime)
+	require.Equal(t, 0, summary.MissingUpdatedAt)
+	require.Empty(t, summary.ListErrors)
+	require.Equal(t, 5, summary.CursorEntriesAfter)
+	require.NotContains(t, seeded.ConnectorCursor, "doc:stale")
+	require.Equal(t, "existing-content-hash", seeded.ConnectorCursor["doc:notime"])
+
+	// Subsequent incremental sync with no changes must skip every seeded file (only doc without update_time would read content).
+	// Give doc:notime a matching content hash by checking only the 4 seeded items via updating doc:notime's expected content.
+	// Wait: doc:notime has no update_time, so FetchIncremental will read doc:notime once; the 4 seeded items must make 0 calls.
+	items, curAfter, err := c.FetchIncremental(t.Context(), cfg, seeded)
+	require.NoError(t, err)
+	require.Equal(t, 1, contentCalls, "only doc without update_time should be read; all 4 seeded items must be skipped")
+	require.Len(t, items, 1)
+	require.Equal(t, "wecom_drive:notime", items[0].ExternalID)
+
+	// Next incremental sync with 1 updated doc + 1 brand-new doc must fetch ONLY those 2 (plus notime content-hash check).
+	docUpdated = "2026-12-25 16:00:00"
+	includeNewDoc = true
+	contentCalls = 0
+	items2, _, err := c.FetchIncremental(t.Context(), cfg, curAfter)
+	require.NoError(t, err)
+	require.Equal(t, 3, contentCalls, "should read updated d1, new d_new, and timeless notime (skipped by content hash)")
+	require.Len(t, items2, 2, "only updated d1 and new d_new should be emitted")
+	require.Equal(t, "wecom_drive:d_new", items2[0].ExternalID)
+	require.Equal(t, "wecom_drive:d1", items2[1].ExternalID)
+}
+
+func TestExcludedExternalIDNeverResyncsEvenOnUpdateOrFullSync(t *testing.T) {
+	docCalls := 0
+	fileDownloads := 0
+	c := mockDrive(t, func(endpoint string, p map[string]any) any {
+		switch endpoint {
+		case "/disk/files/list":
+			return map[string]any{"files": []diskItem{
+				{ID: "d_blocked", Type: "word", FolderID: "f1", Name: "过时手册", DocID: "w3_blocked", Updated: "2026-12-28 12:00:00"},
+				{ID: "p_blocked", Type: "file", FolderID: "f1", Name: "旧工单.pdf", Size: 4, Updated: "2026-12-28 12:00:00"},
+				{ID: "d_keep", Type: "word", FolderID: "f1", Name: "新版手册", DocID: "w3_keep", Updated: "2026-12-28 12:00:00"},
+			}}
+		case "/doc/contents/get":
+			docCalls++
+			require.Equal(t, "w3_keep", p["docid"], "blocked online doc must never be read")
+			return map[string]any{"content": "fresh-manual"}
+		case "/disk/files/download":
+			fileDownloads++
+			t.Fatalf("blocked uploaded file must never be downloaded: %v", p)
+		}
+		t.Fatalf("unexpected endpoint %s %v", endpoint, p)
+		return nil
+	})
+	cfg := config("folder:f1")
+	cfg.Settings = map[string]any{
+		"excluded_external_ids": []any{"wecom_drive:d_blocked", "p_blocked"},
+	}
+
+	// Full sync (old = nil) must completely skip both blocked items and emit only d_keep.
+	items, cur, err := c.FetchIncremental(t.Context(), cfg, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, docCalls)
+	require.Equal(t, 0, fileDownloads)
+	require.Len(t, items, 1)
+	require.Equal(t, "wecom_drive:d_keep", items[0].ExternalID)
+	require.NotContains(t, cur.ConnectorCursor, "doc:d_blocked")
+	require.NotContains(t, cur.ConnectorCursor, "file:p_blocked")
 }

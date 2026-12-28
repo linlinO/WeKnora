@@ -342,6 +342,7 @@ type Service struct {
 	// cmdRegistry holds all registered slash-commands.
 	cmdRegistry        *CommandRegistry
 	correctionAdminIDs map[string]struct{}
+	dmFileIngest       *dmFileIngestManager
 
 	// channels maps channel ID -> running channel state
 	channels      map[string]*channelState
@@ -1892,6 +1893,9 @@ func (s *Service) HandleMessage(ctx context.Context, msg *IncomingMessage, chann
 	if customAgent != nil {
 		sessionCtx = types.ApplyAgentMemoryPreference(sessionCtx, customAgent.Config.MemoryEnabled)
 	}
+	if handled, err := s.handleDMFileIngest(sessionCtx, msg, adapter, channel, customAgent); handled {
+		return err
+	}
 	if handled, err := s.handleMemoryMessage(sessionCtx, msg, adapter); handled {
 		return err
 	}
@@ -2301,8 +2305,12 @@ func (s *Service) handleCommand(
 	}
 
 	// Send the command reply, respecting the configured output mode.
+	// WeCom WebSocket's replace-stream protocol rejects rapid back-to-back
+	// frames for the same req_id with code=6000 (data version conflict).
+	// Instant command replies already have complete text, so WeCom uses
+	// SendReply (a single atomic stream frame with finish=true).
 	sent := false
-	if channel.OutputMode != "full" {
+	if channel.OutputMode != "full" && msg.Platform != PlatformWeCom {
 		if streamer, ok := adapter.(StreamSender); ok {
 			if err := s.sendStreamReply(ctx, msg, streamer, result.Content); err != nil {
 				logger.Warnf(ctx, "[IM] Stream reply for command /%s failed, falling back: %v", cmd.Name(), err)
@@ -2871,6 +2879,11 @@ func (s *Service) handleMessageStream(ctx context.Context, msg *IncomingMessage,
 			})
 			streamedAny = true
 		}
+		if data.Success && assistantMsg != nil {
+			refs := []*types.SearchResult(assistantMsg.KnowledgeReferences)
+			collectIMToolResultReferences(&refs, data.ToolName, data.Data)
+			assistantMsg.KnowledgeReferences = types.References(refs)
+		}
 		bufMu.Unlock()
 		logger.Debugf(ctx, "[IM] Tool result streamed to IM: tool=%s success=%v duration=%dms",
 			data.ToolName, data.Success, data.Duration)
@@ -3037,6 +3050,9 @@ loop:
 	if notice := s.buildIMMCPAuthNotice(ctx, authServices); notice != "" {
 		finalDisplay = appendIMAuthNotice(finalDisplay, notice)
 		answer = appendIMAuthNotice(answer, notice)
+	}
+	if !noVisibleContent && finalErr == nil {
+		finalDisplay = s.decorateIMAnswerWithEvidence(outCtx, msg, customAgent, kbIDs, assistantMsg.KnowledgeReferences, finalDisplay, finalErr)
 	}
 	s.recordOpsAssistantTurn(ctx, answer)
 

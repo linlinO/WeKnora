@@ -22,6 +22,8 @@ func TestStripAtMentionBasic(t *testing.T) {
 		{"multi-word bot single-space chinese", "@WeKnora Bot 什么是老登", "什么是老登"},
 		{"leading whitespace", "  @Bot  hello  ", "hello"},
 		{"double-space in user content", "@Bot  hello  world", "hello  world"},
+		{"chinese bot with ascii-prefixed query", "@小济 R5设备路径与模型继承链数据 怎么刷新?", "R5设备路径与模型继承链数据 怎么刷新?"},
+		{"chinese bot with u2005 and ascii-prefixed query", "@小济\u2005R5设备路径 怎么刷新?", "R5设备路径 怎么刷新?"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

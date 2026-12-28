@@ -21,7 +21,10 @@ const (
 	apiHost                     = "https://qyapi.weixin.qq.com"
 	authPath                    = "/cgi-bin/aibot/cli/get_cli_config"
 	tokenExpired       apiError = 853004
+	authExpired        apiError = 850003
 	rateLimited        apiError = 850005
+	docNotJoined       apiError = 640008
+	docDailyLimit      apiError = 640459
 	defaultPollTimeout          = 120 * time.Second
 	minPollDelay                = 500 * time.Millisecond
 )

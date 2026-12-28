@@ -23,10 +23,59 @@ export function listAnswerFeedback(filters: Record<string, string | number> = {}
   return get(`/api/v1/admin/answer-feedback?${params}`) as Promise<{ data: AnswerFeedback[]; total: number; status_counts: Record<string, number> }>
 }
 
+export interface FeedbackReferenceDoc {
+  knowledge_id: string
+  title: string
+  file_name: string
+  folder_path: string
+  channel: string
+  chunk_count?: number
+  max_score?: number
+  datasource_id?: string
+  external_id?: string
+  wecom_file_id?: string
+  is_wecom_synced: boolean
+  deleted: boolean
+  excluded_from_sync: boolean
+}
+
 export function getAnswerFeedback(id: string) {
   return get(`/api/v1/admin/answer-feedback/${encodeURIComponent(id)}`) as Promise<{
     data: AnswerFeedback; proposal: KnowledgeEvolutionProposal | null; regression: KnowledgeRegressionRun | null
     references: Array<{ knowledge_id?: string; knowledge_title?: string; content?: string }>
+    reference_docs?: FeedbackReferenceDoc[]
+  }>
+}
+
+export function deleteKnowledgeBatch(payload: {
+  knowledge_ids: string[]
+  exclude_from_sync?: boolean
+  note?: string
+  scope_type?: string
+  scope_id?: string
+}) {
+  return post('/api/v1/admin/answer-feedback/delete-knowledge', payload) as Promise<{
+    success: boolean
+    deleted: Array<{ knowledge_id: string; file_name: string; datasource_id?: string; excluded_from_sync: boolean }>
+    excluded_datasources: string[]
+  }>
+}
+
+export function deleteFeedbackKnowledge(
+  id: string,
+  payload: {
+    knowledge_ids: string[]
+    exclude_from_sync?: boolean
+    close_feedback?: boolean
+    note?: string
+  },
+) {
+  return post(`/api/v1/admin/answer-feedback/${encodeURIComponent(id)}/delete-knowledge`, payload) as Promise<{
+    success: boolean
+    data: AnswerFeedback
+    deleted: Array<{ knowledge_id: string; file_name: string; datasource_id?: string; excluded_from_sync: boolean }>
+    excluded_datasources: string[]
+    reference_docs: FeedbackReferenceDoc[]
   }>
 }
 

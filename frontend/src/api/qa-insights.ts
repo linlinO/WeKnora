@@ -11,11 +11,12 @@ export interface QAAnswer {
   id: string; answer: string; generation_status: string; delivery_status: string; model_name: string; model_id: string
   agent_id: string; memory_count: number; duration_ms: number; created_at: string
   memory_diagnostic?: import('./memory-admin').MemoryDiagnostic | null
-  references: Array<{ knowledge_title?: string; knowledge_id?: string; content?: string; chunk_id?: string }> | null
+  references: Array<{ knowledge_title?: string; knowledge_filename?: string; knowledge_id?: string; content?: string; chunk_id?: string; score?: number }> | null
 }
 export interface QADetail {
   data: QAQuestion; answers: QAAnswer[]
   feedback: Array<{ id: string; rating: string; source: string; status: string; reason: string; message_id: string }>
+  reference_docs_by_answer?: Record<string, import('./answer-feedback').FeedbackReferenceDoc[]>
 }
 export function insightList<T>(kind: 'questions' | 'topics', filters: Record<string, string | number>) {
   const params = new URLSearchParams(Object.entries(filters).map(([k,v])=>[k,String(v)]))

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -175,8 +176,30 @@ func (h *QAInsightsHandler) Detail(c *gin.Context) {
 		return
 	}
 	ids := []string{}
-	for _, a := range answers {
+	refDocsByAnswer := make(map[string][]FeedbackReferenceDoc, len(answers))
+	for i := range answers {
+		a := &answers[i]
 		ids = append(ids, a.ID)
+		var refs types.References
+		if len(a.References) > 0 && string(a.References) != "null" {
+			_ = json.Unmarshal(a.References, &refs)
+		}
+		if len(refs) == 0 && a.ID != "" {
+			var msg types.Message
+			if h.db.WithContext(c.Request.Context()).Model(&types.Message{}).
+				Select("messages.knowledge_references, messages.agent_steps").
+				Joins("JOIN sessions ON sessions.id = messages.session_id").
+				Where("messages.id = ? AND sessions.tenant_id = ?", a.ID, tenant).
+				Find(&msg).Error == nil {
+				refs = resolveMessageReferences(msg)
+				if len(refs) > 0 {
+					if rawRefs, err := json.Marshal(refs); err == nil {
+						a.References = types.JSON(rawRefs)
+					}
+				}
+			}
+		}
+		refDocsByAnswer[a.ID] = buildReferenceDocSummaries(c.Request.Context(), h.db, tenant, refs)
 	}
 	feedback := []types.AnswerFeedback{}
 	if len(ids) > 0 {
@@ -185,7 +208,7 @@ func (h *QAInsightsHandler) Detail(c *gin.Context) {
 			return
 		}
 	}
-	c.JSON(200, gin.H{"data": q, "answers": answers, "feedback": feedback})
+	c.JSON(200, gin.H{"data": q, "answers": answers, "feedback": feedback, "reference_docs_by_answer": refDocsByAnswer})
 }
 
 func (h *QAInsightsHandler) TopicDetail(c *gin.Context) {

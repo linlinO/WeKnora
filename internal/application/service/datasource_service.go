@@ -1025,11 +1025,37 @@ func (s *DataSourceService) resolveAutoTagIDs(ctx context.Context, ds *types.Dat
 // display (Tencent/WeKnora#2136 / #1262).
 const maxSyncResultErrors = 100
 
+// maxSyncResultItems bounds the per-document synced sample retained in
+// SyncResult.Items so operators can see which documents were synced without
+// creating multi-MB JSONB rows on huge runs.
+const maxSyncResultItems = 200
+
 // recordSyncError appends an error sample to result.Errors, capped at
 // maxSyncResultErrors. Callers still increment result.Failed for the exact count.
 func recordSyncError(result *types.SyncResult, item types.SyncItemError) {
 	if len(result.Errors) < maxSyncResultErrors {
 		result.Errors = append(result.Errors, item)
+	}
+}
+
+// recordSyncDocument records a synced (created/updated/unchanged) document in
+// result.Items, capped at maxSyncResultItems. Actual writes (created/updated)
+// take priority over unchanged skips when the list reaches its cap.
+func recordSyncDocument(result *types.SyncResult, doc types.SyncDocumentResult) {
+	if result == nil {
+		return
+	}
+	if len(result.Items) < maxSyncResultItems {
+		result.Items = append(result.Items, doc)
+		return
+	}
+	if doc.Action == "created" || doc.Action == "updated" {
+		for i := len(result.Items) - 1; i >= 0; i-- {
+			if result.Items[i].Action == "unchanged" {
+				result.Items[i] = doc
+				return
+			}
+		}
 	}
 }
 
@@ -1273,7 +1299,7 @@ func (s *DataSourceService) applyFetchedItem(
 		return false, nil
 	}
 
-	isUpdate, err := s.ingestItem(ctx, ds, item, tagIDs)
+	knowledgeID, isUpdate, err := s.ingestItemWithID(ctx, ds, item, tagIDs)
 	if err != nil {
 		itemLabel := syncErrorItemLabel(item)
 		var dupErr *types.DuplicateKnowledgeError
@@ -1284,6 +1310,18 @@ func (s *DataSourceService) applyFetchedItem(
 			// Duplicate file/URL is not a failure — count as skipped.
 			logger.Infof(ctx, "item %q (external_id=%s) already exists, skipping", item.Title, item.ExternalID)
 			result.Skipped++
+			dupKBID := ""
+			if dupErr.Knowledge != nil {
+				dupKBID = dupErr.Knowledge.ID
+			}
+			recordSyncDocument(result, types.SyncDocumentResult{
+				ExternalID:  item.ExternalID,
+				Title:       nonEmptyString(item.Title, item.FileName),
+				Path:        item.FileName,
+				KnowledgeID: dupKBID,
+				Action:      "unchanged",
+				Status:      "unchanged",
+			})
 		case errors.Is(err, ErrInvalidFileType):
 			result.Failed++
 			recordSyncError(result, types.SyncItemError{
@@ -1350,8 +1388,24 @@ func (s *DataSourceService) applyFetchedItem(
 		}
 	} else if isUpdate {
 		result.Updated++
+		recordSyncDocument(result, types.SyncDocumentResult{
+			ExternalID:  item.ExternalID,
+			Title:       nonEmptyString(item.Title, item.FileName),
+			Path:        item.FileName,
+			KnowledgeID: knowledgeID,
+			Action:      "updated",
+			Status:      "ready",
+		})
 	} else {
 		result.Created++
+		recordSyncDocument(result, types.SyncDocumentResult{
+			ExternalID:  item.ExternalID,
+			Title:       nonEmptyString(item.Title, item.FileName),
+			Path:        item.FileName,
+			KnowledgeID: knowledgeID,
+			Action:      "created",
+			Status:      "ready",
+		})
 	}
 	return false, nil
 }
@@ -1457,6 +1511,29 @@ type streamSyncHandler struct {
 	// unchangedItems counts in-scope items skipped by the connector's cursor
 	// fast-path as already up to date during this run.
 	unchangedItems int
+	lastLogFlush   time.Time
+	sinceLastFlush int
+}
+
+func (h *streamSyncHandler) flushSyncLogProgress(ctx context.Context) {
+	if h.svc == nil || h.svc.syncLogRepo == nil || h.syncLog == nil || h.result == nil {
+		return
+	}
+	h.syncLog.ItemsTotal = h.result.Total
+	h.syncLog.ItemsCreated = h.result.Created
+	h.syncLog.ItemsUpdated = h.result.Updated
+	h.syncLog.ItemsDeleted = h.result.Deleted
+	h.syncLog.ItemsSkipped = h.result.Skipped
+	h.syncLog.ItemsFailed = h.result.Failed
+	if resultJSON, err := h.result.ToJSON(); err == nil {
+		h.syncLog.Result = resultJSON
+	}
+	if err := h.svc.syncLogRepo.UpdateResult(ctx, h.syncLog); err != nil {
+		logger.Warnf(ctx, "failed to persist sync log progress: %v", err)
+		return
+	}
+	h.lastLogFlush = time.Now()
+	h.sinceLastFlush = 0
 }
 
 var _ datasource.UnchangedItemRecorder = (*streamSyncHandler)(nil)
@@ -1481,6 +1558,10 @@ func (h *streamSyncHandler) Emit(ctx context.Context, item types.FetchedItem) er
 	createdBefore := h.result.Created
 	updatedBefore := h.result.Updated
 	nonBlocking, err := h.svc.applyFetchedItem(withKBActivitySuppressed(ctx), h.ds, &item, h.tagIDs, h.result)
+	h.sinceLastFlush++
+	if h.lastLogFlush.IsZero() || (h.sinceLastFlush >= 10 && time.Since(h.lastLogFlush) >= 2*time.Second) || time.Since(h.lastLogFlush) >= 5*time.Second {
+		h.flushSyncLogProgress(ctx)
+	}
 	if item.RetryOnFailure && h.result.Failed > failedBefore {
 		h.ingestErr = fmt.Errorf("streamed item %q was not accepted; retry synchronization", item.ExternalID)
 		return h.ingestErr
@@ -1530,15 +1611,7 @@ func (h *streamSyncHandler) Checkpoint(ctx context.Context, cursor *types.SyncCu
 	}
 
 	// Best-effort live progress; a failure here must not abort the sync.
-	h.syncLog.ItemsTotal = h.result.Total
-	h.syncLog.ItemsCreated = h.result.Created
-	h.syncLog.ItemsUpdated = h.result.Updated
-	h.syncLog.ItemsDeleted = h.result.Deleted
-	h.syncLog.ItemsSkipped = h.result.Skipped
-	h.syncLog.ItemsFailed = h.result.Failed
-	if err := h.svc.syncLogRepo.UpdateResult(ctx, h.syncLog); err != nil {
-		logger.Warnf(ctx, "failed to persist sync log progress at checkpoint: %v", err)
-	}
+	h.flushSyncLogProgress(ctx)
 	return nil
 }
 
@@ -1612,13 +1685,23 @@ func (s *DataSourceService) processSyncStreaming(
 	if iso, ok := sc.(datasource.ItemFailureIsolatingConnector); ok && iso.IsolatesItemIngestFailures() {
 		isolateItemFailures = true
 	}
-	result := &types.SyncResult{}
+	result := &types.SyncResult{Trigger: payload.Trigger}
 	if ds.Type == types.ConnectorTypeWecomDrive && attempt > 0 && syncLog.Status == types.SyncLogStatusRunning {
-		// The resumed scan skips accepted fingerprints. Retain their counts,
-		// while letting this attempt re-evaluate failures.
+		// The resumed scan skips accepted fingerprints. Retain their counts
+		// and previously recorded synced documents while re-evaluating failures.
 		result.Created, result.Updated = syncLog.ItemsCreated, syncLog.ItemsUpdated
 		result.Skipped = syncLog.ItemsSkipped
 		result.Total = result.Created + result.Updated + result.Skipped
+		if len(syncLog.Result) > 0 {
+			var prev types.SyncResult
+			if json.Unmarshal(syncLog.Result, &prev) == nil {
+				for _, doc := range prev.Items {
+					if doc.Status != "failed" {
+						recordSyncDocument(result, doc)
+					}
+				}
+			}
+		}
 	}
 	handler := &streamSyncHandler{
 		svc:                 s,
@@ -1926,12 +2009,24 @@ func (s *DataSourceService) validateDataSourceConfig(ctx context.Context, ds *ty
 //   - Has URL only      → CreateKnowledgeFromURL  (让 WeKnora 下载并解析)
 //
 // Returns (isUpdate, error) — isUpdate is true when an existing item was replaced.
+func nonEmptyString(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
 func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource, item *types.FetchedItem, tagIDs []string) (bool, error) {
+	_, isUpdate, err := s.ingestItemWithID(ctx, ds, item, tagIDs)
+	return isUpdate, err
+}
+
+func (s *DataSourceService) ingestItemWithID(ctx context.Context, ds *types.DataSource, item *types.FetchedItem, tagIDs []string) (string, bool, error) {
 	// Reject unsupported source files before replacing an existing document.
 	// Do not classify generic BadRequest errors: missing storage configuration
 	// also uses that type and must remain retryable.
 	if len(item.Content) > 0 && (IsVideoType(getFileType(item.FileName)) || !isValidFileType(item.FileName)) {
-		return false, ErrInvalidFileType
+		return "", false, ErrInvalidFileType
 	}
 	if len(item.Content) == 0 && item.URL != "" && isFileURL(item.URL, item.FileName, "") {
 		fileName := item.FileName
@@ -1939,7 +2034,7 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 			fileName = extractFileNameFromURL(item.URL)
 		}
 		if IsVideoType(getFileType(fileName)) || !isValidFileType(fileName) {
-			return false, ErrInvalidFileType
+			return "", false, ErrInvalidFileType
 		}
 	}
 	// Channel decides the knowledge "source" label shown in the UI. Prefer the
@@ -1991,7 +2086,7 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 		repo := s.knowledgeService.GetRepository()
 		existing, err := repo.FindByDataSourceExternalID(ctx, ds.TenantID, ds.KnowledgeBaseID, ds.ID, item.ExternalID)
 		if err != nil {
-			return false, fmt.Errorf("check existing datasource knowledge: %w", err)
+			return "", false, fmt.Errorf("check existing datasource knowledge: %w", err)
 		}
 		if existing != nil {
 			// Conflict strategy "skip" (跳过已存在): the item already exists in
@@ -2004,7 +2099,7 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 					"item %q (external_id=%s) already exists as knowledge %s, conflict strategy skip → skipping",
 					item.Title, item.ExternalID, existing.ID,
 				)
-				return false, &types.DuplicateKnowledgeError{
+				return "", false, &types.DuplicateKnowledgeError{
 					Message: fmt.Sprintf(
 						"knowledge already exists for external_id %s (conflict strategy: skip)",
 						item.ExternalID,
@@ -2012,13 +2107,17 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 					Knowledge: existing,
 				}
 			}
-			_, err := s.knowledgeService.ReplaceKnowledgeFromDataSource(
+			replaced, err := s.knowledgeService.ReplaceKnowledgeFromDataSource(
 				ctx, existing.ID, item, metadata, tagIDs, channel)
 			var dupErr *types.DuplicateKnowledgeError
 			if err == nil || (errors.As(err, &dupErr) && dupIsSameNode(dupErr, item)) {
 				s.sweepStaleSubtree(ctx, ds, item)
 			}
-			return err == nil, err
+			replacedID := existing.ID
+			if replaced != nil && replaced.ID != "" {
+				replacedID = replaced.ID
+			}
+			return replacedID, err == nil, err
 		}
 	}
 
@@ -2029,9 +2128,9 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 		// provider:// URLs before chunking.
 		fh, err := bytesToFileHeader(item.Content, item.FileName)
 		if err != nil {
-			return isUpdate, fmt.Errorf("build file header: %w", err)
+			return "", isUpdate, fmt.Errorf("build file header: %w", err)
 		}
-		if _, err := s.knowledgeService.CreateKnowledgeFromFile(
+		created, err := s.knowledgeService.CreateKnowledgeFromFile(
 			ctx,
 			ds.KnowledgeBaseID,
 			fh,
@@ -2041,7 +2140,8 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 			tagIDs,        // auto-tag from data source
 			channel,
 			nil,
-		); err != nil {
+		)
+		if err != nil {
 			var dupErr *types.DuplicateKnowledgeError
 			if errors.As(err, &dupErr) && dupIsSameNode(dupErr, item) {
 				// Identical content is already present in the KB under THIS node's
@@ -2049,10 +2149,14 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 				// subtree so children removed from the doc do not linger.
 				s.sweepStaleSubtree(ctx, ds, item)
 			}
-			return isUpdate, err
+			return "", isUpdate, err
 		}
 		s.sweepStaleSubtree(ctx, ds, item)
-		return isUpdate, nil
+		createdID := ""
+		if created != nil {
+			createdID = created.ID
+		}
+		return createdID, isUpdate, nil
 	}
 
 	// Case 2: only a remote URL — let WeKnora handle downloading and parsing
@@ -2077,15 +2181,17 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 				// subtree so children removed from the doc do not linger.
 				s.sweepStaleSubtree(ctx, ds, item)
 			}
-			return isUpdate, err
+			return "", isUpdate, err
 		}
 		// URL-created knowledge has no metadata, so a later deletion could
 		// never find it. Attach the datasource keys on fresh creation only;
 		// the duplicate path reuses an existing row that must not be re-tagged.
+		createdID := ""
 		if created != nil {
+			createdID = created.ID
 			metadataBytes, mErr := json.Marshal(metadata)
 			if mErr != nil {
-				return isUpdate, fmt.Errorf("marshal datasource metadata: %w", mErr)
+				return "", isUpdate, fmt.Errorf("marshal datasource metadata: %w", mErr)
 			}
 			created.Metadata = types.JSON(metadataBytes)
 			// Only the metadata column: the processing task is already
@@ -2095,14 +2201,14 @@ func (s *DataSourceService) ingestItem(ctx context.Context, ds *types.DataSource
 			if uErr := s.knowledgeService.GetRepository().UpdateKnowledgeColumn(
 				ctx, created.ID, "metadata", created.Metadata,
 			); uErr != nil {
-				return isUpdate, fmt.Errorf("attach datasource metadata: %w", uErr)
+				return "", isUpdate, fmt.Errorf("attach datasource metadata: %w", uErr)
 			}
 		}
 		s.sweepStaleSubtree(ctx, ds, item)
-		return isUpdate, nil
+		return createdID, isUpdate, nil
 	}
 
-	return isUpdate, fmt.Errorf("item has neither content nor URL")
+	return "", isUpdate, fmt.Errorf("item has neither content nor URL")
 }
 
 // dupIsSameNode reports whether a duplicate-content error means the parent still

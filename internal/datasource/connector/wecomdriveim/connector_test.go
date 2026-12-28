@@ -197,3 +197,66 @@ func TestAuthRefreshAndLongTaskProtocol(t *testing.T) {
 		t.Fatalf("err=%v auth=%d calls=%d polls=%d", e, auth, calls, polls)
 	}
 }
+
+func TestWecomDriveIMIncrementalSkipsUnchangedAndShortCircuitsQuota(t *testing.T) {
+	docCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var env struct {
+			Payload string `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&env)
+		var req map[string]any
+		_ = json.Unmarshal([]byte(env.Payload), &req)
+		switch r.URL.Path {
+		case "/cli/disk/files/get":
+			reply(w, map[string]any{"file": file{ID: "root", SpaceID: "s", Path: "r", Type: "folder"}})
+		case "/cli/disk/files/search":
+			reply(w, map[string]any{"files": []file{
+				{ID: "1", DocID: "w3_1", SpaceID: "s", Path: "r/r1", Name: "r1", Type: "word", Updated: "2026-12-24 00:01:00"},
+				{ID: "2", DocID: "w3_2", SpaceID: "s", Path: "r/r2", Name: "r2", Type: "word", Updated: "2026-12-24 00:02:00"},
+				{ID: "3", DocID: "w3_3", SpaceID: "s", Path: "r/r3", Name: "r3", Type: "word", Updated: "2026-12-24 00:03:00"},
+			}})
+		case "/cli/doc/contents/get":
+			docCalls++
+			if req["docid"] == "w3_1" {
+				reply(w, map[string]any{"content": "ok-body"})
+				return
+			}
+			if req["docid"] == "w3_2" {
+				inner, _ := json.Marshal(map[string]any{"error": map[string]any{"code": 640459}})
+				_ = json.NewEncoder(w).Encode(map[string]any{"errcode": 0, "results_json": string(inner)})
+				return
+			}
+			t.Fatalf("w3_3 must short-circuit after 640459")
+		}
+	}))
+	defer server.Close()
+	cfg := testConfig()
+	cfg.Settings["directories"] = []Directory{{Source: "root", Target: "target"}}
+
+	h1 := &collector{}
+	cur1, err := testConnector(server).FetchStream(context.Background(), cfg, nil, h1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if docCalls != 2 {
+		t.Fatalf("round1 docCalls=%d want 2", docCalls)
+	}
+	if len(h1.items) != 3 || !strings.Contains(h1.items[1].Metadata["error"], "640459") || !strings.Contains(h1.items[2].Metadata["error"], "640459") {
+		t.Fatalf("unexpected round1 items: %#v", h1.items)
+	}
+
+	// Round 2 with cur1: w3_1 skips /doc/contents/get completely; only w3_2 hits API before short-circuiting w3_3.
+	docCalls = 0
+	h2 := &collector{}
+	_, err = testConnector(server).FetchStream(context.Background(), cfg, cur1, h2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if docCalls != 1 {
+		t.Fatalf("round2 docCalls=%d want 1 (w3_1 must be skipped by cursor)", docCalls)
+	}
+	if h2.items[0].Metadata["unchanged_by_cursor"] != "true" {
+		t.Fatalf("expected w3_1 to be marked unchanged_by_cursor, got %#v", h2.items[0].Metadata)
+	}
+}

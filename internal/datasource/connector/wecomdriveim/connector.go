@@ -243,7 +243,7 @@ func destination(f file, rs []root) (string, string, error) {
 	}
 	return dest, source, nil
 }
-func (c *Connector) FetchStream(ctx context.Context, cfg *types.DataSourceConfig, _ *types.SyncCursor, h datasource.StreamHandler) (*types.SyncCursor, error) {
+func (c *Connector) FetchStream(ctx context.Context, cfg *types.DataSourceConfig, old *types.SyncCursor, h datasource.StreamHandler) (*types.SyncCursor, error) {
 	cli, s, e := c.connect(ctx, cfg)
 	if e != nil {
 		return nil, e
@@ -256,7 +256,15 @@ func (c *Connector) FetchStream(ctx context.Context, cfg *types.DataSourceConfig
 	if e != nil {
 		return nil, e
 	}
-	next := &types.SyncCursor{LastSyncTime: time.Now().UTC()}
+	next := &types.SyncCursor{
+		LastSyncTime:    time.Now().UTC(),
+		ConnectorCursor: map[string]any{},
+	}
+	if old != nil {
+		for k, v := range old.ConnectorCursor {
+			next.ConnectorCursor[k] = v
+		}
+	}
 	seenDocs := map[string]bool{}
 	for _, f := range list {
 		if e := ctx.Err(); e != nil {
@@ -274,10 +282,26 @@ func (c *Connector) FetchStream(ctx context.Context, cfg *types.DataSourceConfig
 			continue
 		}
 		seenDocs[external] = true
+		if isExcludedIMDoc(cfg, external, f.ID) {
+			continue
+		}
 		item := types.FetchedItem{ExternalID: external, Title: f.Name, FileName: dest, ContentType: "text/markdown", URL: f.URL, SourceResourceID: source, Metadata: map[string]string{"channel": "wecom_drive_im", "source_url": f.URL, "source_path": f.Path, "wecom_file_id": f.ID}}
 		loc := time.FixedZone("Asia/Shanghai", 8*3600)
 		item.UpdatedAt, _ = time.ParseInLocation("2006-01-02 15:04:05", f.Updated, loc)
 		item.CreatedAt, _ = time.ParseInLocation("2006-01-02 15:04:05", f.Created, loc)
+		// Skip re-reading unchanged reports in incremental runs to preserve
+		// WeCom's daily per-user online-doc quota (640459).
+		metaFP := ""
+		if strings.TrimSpace(f.Updated) != "" {
+			metaFP = dest + "\n" + strings.TrimSpace(f.Updated)
+		}
+		if old != nil && metaFP != "" && old.ConnectorCursor[external] == metaFP {
+			item.Metadata["unchanged_by_cursor"] = "true"
+			if err := h.Emit(ctx, item); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		content, err := readDocument(ctx, cli, f)
 		if err != nil {
 			item.Metadata["error"] = err.Error()
@@ -286,6 +310,9 @@ func (c *Connector) FetchStream(ctx context.Context, cfg *types.DataSourceConfig
 			item.Content = []byte(fmt.Sprintf("# %s\n\n来源路径：%s\n\n来源链接：%s\n\n源更新时间：%s\n\n%s\n", f.Name, f.Path, f.URL, f.Updated, content))
 			hash := sha256.Sum256(item.Content)
 			item.Metadata["wecom_content_hash"] = hex.EncodeToString(hash[:])
+			if metaFP != "" {
+				next.ConnectorCursor[external] = metaFP
+			}
 		}
 		if err := h.Emit(ctx, item); err != nil {
 			return nil, err
@@ -452,4 +479,37 @@ func readDocument(ctx context.Context, c *apiClient, f file) (string, error) {
 		}
 	}
 	return normalizeMarkdown(r.Content)
+}
+
+func isExcludedIMDoc(cfg *types.DataSourceConfig, externalID, fileID string) bool {
+	if cfg == nil || cfg.Settings == nil {
+		return false
+	}
+	raw, ok := cfg.Settings["excluded_external_ids"]
+	if !ok || raw == nil {
+		return false
+	}
+	match := func(v string) bool {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return false
+		}
+		return (externalID != "" && (v == externalID || v == "wecom_drive:"+externalID)) ||
+			(fileID != "" && (v == fileID || v == "wecom_drive:"+fileID))
+	}
+	switch list := raw.(type) {
+	case []string:
+		for _, v := range list {
+			if match(v) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range list {
+			if s, ok := item.(string); ok && match(s) {
+				return true
+			}
+		}
+	}
+	return false
 }

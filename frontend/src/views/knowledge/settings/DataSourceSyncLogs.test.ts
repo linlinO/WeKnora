@@ -134,6 +134,27 @@ test('DataSourceSyncLogs surfaces deleted_items with titles and external IDs acr
       }),
       '云盘目录/目录一/源码管理流程.png — 上传图片文件需要设置VLM模型',
     )
+
+    // Legacy bare WeCom API error strings translate cleanly and aggregate in failureReasonSummary.
+    const wecomLog = {
+      ...vm.logs[0],
+      items_created: 1,
+      items_failed: 2,
+      result: {
+        items: [
+          { external_id: 'wecom_drive:pdf-1', title: '邮件发送FAQ.pdf', path: '问题处理组/邮件发送FAQ.pdf', knowledge_id: 'kb-doc-1', action: 'created', status: 'ready' },
+        ],
+        errors: [
+          { title: '问题处理组/巡检终端MAC', message: 'check WeCom document authorization: WeCom /doc/contents/get: WeCom API error 640008' },
+          { title: '问题处理组/安装器使用说明', message: 'check WeCom document authorization: WeCom /doc/contents/get: WeCom API error 640459' },
+        ],
+      },
+    }
+    assert.equal(vm.syncedItems(wecomLog).length, 1)
+    assert.equal(vm.syncedItems(wecomLog)[0].title, '邮件发送FAQ.pdf')
+    assert.match(vm.resolveErrorReason(wecomLog.result.errors[0]), /640008/)
+    assert.match(vm.resolveErrorReason(wecomLog.result.errors[1]), /640459/)
+    assert.equal(vm.failureReasonSummary(wecomLog).length, 2)
   } finally {
     app.unmount()
   }

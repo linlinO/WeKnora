@@ -14,8 +14,23 @@
           <div class="detail-columns"><div class="original-column"><section class="detail-section"><h3>用户问题</h3><p class="preserve">{{ selected.question }}</p></section>
           <section class="detail-section"><h3>用户补充</h3><p class="preserve">{{ selected.reason || '未填写补充说明' }}</p></section>
           <details class="original-answer" open><summary>原回答</summary><div class="answer-markdown" v-html="originalHTML" /></details>
-          <details v-if="references.length" class="original-answer"><summary>引用知识（{{ references.length }}）</summary>
-            <section v-for="(item, index) in references" :key="index" class="reference-item"><strong>{{ item.knowledge_title || item.knowledge_id || '知识片段' }}</strong><p class="preserve">{{ item.content }}</p></section></details>
+          <details v-if="groupedReferences.length" class="original-answer" open><summary>引用知识（共 {{ groupedReferences.length }} 篇文档 / {{ references.length }} 段）</summary>
+            <div v-for="doc in groupedReferences" :key="doc.key" class="reference-doc-group">
+              <div class="reference-doc-header">
+                <strong>{{ doc.file_name || doc.title }}</strong>
+                <t-tag v-if="doc.deleted" theme="danger" variant="light" size="small">已删除</t-tag>
+                <span class="muted">命中 {{ doc.chunk_count || doc.chunks.length }} 段<template v-if="doc.max_score > 0"> · 最高相关度 {{ doc.max_score.toFixed(2) }}</template></span>
+              </div>
+              <div v-if="doc.folder_path" class="muted" style="font-size:12px;margin-bottom:4px">目录：{{ doc.folder_path }}</div>
+              <details v-if="doc.chunks.length" class="reference-doc-chunks">
+                <summary>查看命中的 {{ doc.chunks.length }} 段原文</summary>
+                <section v-for="(ch, ci) in doc.chunks" :key="ch.chunk_id || ci" class="reference-item">
+                  <div class="muted" style="font-size:12px">片段 {{ ci + 1 }}<template v-if="ch.score"> · 相关度 {{ ch.score.toFixed(2) }}</template></div>
+                  <p class="preserve">{{ ch.content }}</p>
+                </section>
+              </details>
+            </div>
+          </details>
           </div><div class="processing-column"><section v-if="selected.rating === 'useful' && !correctionEnabled && ['pending', 'reviewed'].includes(selected.status)" class="useful-panel">
             <h3>这是一条有用反馈</h3><p>可标记已阅；如审核后发现答案有误，可转入纠错，用户原始评价会保留。</p>
             <div class="actions"><t-button v-if="selected.status === 'pending'" :loading="busy" @click="review('acknowledge')">标记已阅</t-button>
@@ -45,6 +60,42 @@
             <t-button v-if="proposal?.supersedes_knowledge_id && proposal.status === 'published'" variant="outline" theme="warning" :disabled="busy" @click="rollbackOpen = true">回滚此版本</t-button></section>
           <p v-if="proposal?.status === 'rejected'" class="muted">该纠错版本已回滚，旧版本已恢复。</p>
           <section v-if="['ignored', 'withdrawn'].includes(selected.status)" class="detail-section"><h3>处理记录</h3><p>{{ selected.status === 'ignored' ? '该反馈已忽略，可返回列表查看其他待处理反馈。' : '用户已撤回该反馈，原始问题与回答保留供查阅。' }}</p></section>
+          <section v-if="referenceDocs.length" class="cleanup-panel">
+            <h3>不适用文档清理（从知识库删除）</h3>
+            <p class="muted">若审核确认原回答引用的文档本身已过时或不适用于现场，可直接从知识库删除；企业微信同步文档支持自动加入屏蔽名单，防止下次同步再次拉回。</p>
+            <div class="cleanup-doc-list">
+              <label v-for="doc in referenceDocs" :key="doc.knowledge_id" class="cleanup-doc-item" :class="{ 'is-deleted': doc.deleted }">
+                <t-checkbox :checked="selectedDeleteDocIDs.includes(doc.knowledge_id)" :disabled="busy || doc.deleted" @change="(checked: boolean) => toggleDeleteDoc(doc.knowledge_id, checked)" />
+                <div class="cleanup-doc-meta">
+                  <div class="cleanup-doc-title">
+                    <strong>{{ doc.file_name || doc.title || doc.knowledge_id }}</strong>
+                    <t-tag v-if="doc.deleted" theme="danger" variant="light" size="small">已删除</t-tag>
+                    <t-tag v-if="doc.excluded_from_sync" theme="warning" variant="light" size="small">已屏蔽企微重同步</t-tag>
+                    <t-tag v-else-if="doc.is_wecom_synced" theme="primary" variant="light" size="small">企业微信同步</t-tag>
+                    <t-tag v-else variant="light" size="small">手动上传</t-tag>
+                  </div>
+                  <span v-if="doc.folder_path" class="muted">目录：{{ doc.folder_path }}</span>
+                </div>
+              </label>
+            </div>
+            <template v-if="hasDeletableDocs">
+              <div class="cleanup-options">
+                <t-checkbox v-model="excludeFromSync" :disabled="busy">若来源于企业微信同步，同时加入防重同步屏蔽名单（防止再次同步拉回）</t-checkbox>
+                <t-checkbox v-if="['pending', 'correcting'].includes(selected.status)" v-model="closeFeedbackOnDelete" :disabled="busy">删除文档后同时将该反馈标记为「已解决」</t-checkbox>
+                <t-input v-model="deleteDocNote" :disabled="busy" placeholder="可选：删除原因（如：旧版本已废弃 / 与现场不符）" :maxlength="200" />
+              </div>
+              <div class="actions">
+                <t-button theme="danger" variant="outline" :disabled="busy || !selectedDeleteDocIDs.length" @click="deleteConfirmOpen = true">从知识库删除所选文档（{{ selectedDeleteDocIDs.length }}）</t-button>
+              </div>
+              <div v-if="deleteConfirmOpen" class="inline-confirm">
+                <p>确认从知识库永久删除所选的 {{ selectedDeleteDocIDs.length }} 篇文档？{{ excludeFromSync ? '其中企业微信同步来源的文档将同步加入屏蔽名单，后续增量/全量同步均不会再次拉回。' : '' }}</p>
+                <div class="actions">
+                  <t-button theme="danger" :loading="busy" @click="confirmDeleteDocs">确认删除</t-button>
+                  <t-button variant="outline" :disabled="busy" @click="deleteConfirmOpen = false">取消</t-button>
+                </div>
+              </div>
+            </template>
+          </section>
           <div v-if="rollbackOpen" class="inline-confirm"><p>回滚将停用本次纠错知识并恢复旧版本。</p><div class="actions"><t-button theme="warning" :loading="busy" @click="rollback">确认回滚</t-button><t-button variant="outline" @click="rollbackOpen = false">取消</t-button></div></div>
           </div></div>
 
@@ -67,15 +118,21 @@ import FeedbackAnswerEditor from '@/components/FeedbackAnswerEditor.vue'
 import KnowledgeReplayPanel from '@/components/KnowledgeReplayPanel.vue'
 import { listKnowledgeBases } from '@/api/knowledge-base'
 import { getAnswerFeedback, reviewAnswerFeedback, setFeedbackReporterName, createEvolutionDraft,
-  saveEvolutionDraft, publishEvolutionProposal, rollbackEvolutionProposal,
-  type AnswerFeedback, type KnowledgeEvolutionProposal, type KnowledgeRegressionRun } from '@/api/answer-feedback'
+  saveEvolutionDraft, publishEvolutionProposal, rollbackEvolutionProposal, deleteFeedbackKnowledge,
+  type AnswerFeedback, type FeedbackReferenceDoc, type KnowledgeEvolutionProposal, type KnowledgeRegressionRun } from '@/api/answer-feedback'
 import { feedbackStatuses as statusOptions } from './feedbackListState'
+import { groupReferencesByDoc } from './referenceGroups'
 const auth = useAuthStore(), route = useRoute(), router = useRouter()
 const detailLoading = ref(false), processing = ref(false), imageUploading = ref(false), error = ref('')
 const busy = computed(() => processing.value || imageUploading.value)
 const selected = ref<AnswerFeedback | null>(null), proposal = ref<KnowledgeEvolutionProposal | null>(null)
 const regression = ref<KnowledgeRegressionRun | null>(null)
 const references = ref<Array<{ knowledge_id?: string; knowledge_title?: string; content?: string }>>([])
+const referenceDocs = ref<FeedbackReferenceDoc[]>([])
+const selectedDeleteDocIDs = ref<string[]>([])
+const excludeFromSync = ref(true), closeFeedbackOnDelete = ref(true), deleteDocNote = ref(''), deleteConfirmOpen = ref(false)
+const hasDeletableDocs = computed(() => referenceDocs.value.some(d => !d.deleted))
+const groupedReferences = computed(() => groupReferencesByDoc(references.value, referenceDocs.value))
 const knowledgeBases = ref<Array<{ id: string; name: string }>>([])
 const answer = ref(''), savedAnswer = ref(''), testedAnswer = ref(''), kbID = ref(''), title = ref('')
 const confirmConflict = ref(false), reporterOpen = ref(false), reporterName = ref(''), rollbackOpen = ref(false)
@@ -103,6 +160,10 @@ async function openDetail(id: string) {
     const data = await getAnswerFeedback(id)
     if (request !== detailRequest) return
     selected.value = data.data; proposal.value = data.proposal; regression.value = data.regression; references.value = data.references || []
+    referenceDocs.value = data.reference_docs || []
+    selectedDeleteDocIDs.value = []
+    deleteConfirmOpen.value = false
+    deleteDocNote.value = ''
     answer.value = data.proposal?.candidate_answer || ''; savedAnswer.value = answer.value; testedAnswer.value = data.regression ? answer.value : ''
     kbID.value = data.proposal?.knowledge_base_id || data.data.knowledge_base_id || knowledgeBases.value.find(k => k.name === 'XBROTHER')?.id || ''
     title.value = ''; confirmConflict.value = false
@@ -168,6 +229,31 @@ async function rollback() {
   if (!proposal.value) return
   await perform(async () => { await rollbackEvolutionProposal(proposal.value!.id); proposal.value!.status = 'rejected'; rollbackOpen.value = false; MessagePlugin.success('已恢复旧版本') })
 }
+function toggleDeleteDoc(id: string, checked: boolean) {
+  if (checked) {
+    if (!selectedDeleteDocIDs.value.includes(id)) selectedDeleteDocIDs.value = [...selectedDeleteDocIDs.value, id]
+  } else {
+    selectedDeleteDocIDs.value = selectedDeleteDocIDs.value.filter(item => item !== id)
+  }
+}
+async function confirmDeleteDocs() {
+  if (!selected.value || !selectedDeleteDocIDs.value.length) return
+  await perform(async () => {
+    const result = await deleteFeedbackKnowledge(selected.value!.id, {
+      knowledge_ids: selectedDeleteDocIDs.value,
+      exclude_from_sync: excludeFromSync.value,
+      close_feedback: closeFeedbackOnDelete.value && ['pending', 'correcting'].includes(selected.value!.status),
+      note: deleteDocNote.value.trim(),
+    })
+    selected.value = { ...selected.value!, ...result.data }
+    referenceDocs.value = result.reference_docs || []
+    selectedDeleteDocIDs.value = []
+    deleteConfirmOpen.value = false
+    deleteDocNote.value = ''
+    const blockedCount = (result.deleted || []).filter(d => d.excluded_from_sync).length
+    MessagePlugin.success(blockedCount > 0 ? `已删除 ${result.deleted.length} 篇文档，其中 ${blockedCount} 篇已加入企微防重同步屏蔽名单` : `已从知识库删除 ${result.deleted.length} 篇文档`)
+  })
+}
 function ratingLabel(value: string) { return value === 'useful' ? '有用' : value === 'not_useful' ? '无用' : '已撤回' }
 function statusLabel(value: string) { return statusOptions.find(item => item.value === value)?.label || value }
 function proposalStatusLabel(value: string) { return ({ draft: '待审核', conflict: '存在冲突', ready: '待发布', testing: '测试中', publishing: '发布中', published: '已发布', rejected: '已回滚', failed: '失败' } as Record<string,string>)[value] || value }
@@ -207,6 +293,18 @@ onMounted(async () => { useUIStore().closeSettings(); await loadKBs(); await ope
 .reference-item { border-top: 1px solid var(--td-component-border); padding-top: 12px; margin-top: 12px; }
 .useful-panel { padding: 18px; border-radius: 8px; background: var(--td-success-color-1); }
 .correction-panel { display: grid; gap: 14px; }
+.reference-doc-group { padding: 10px 0; border-bottom: 1px dashed var(--td-component-border); }
+.reference-doc-group:last-child { border-bottom: 0; }
+.reference-doc-header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 4px; }
+.reference-doc-chunks summary { cursor: pointer; font-size: 13px; color: var(--td-brand-color); }
+.cleanup-panel { display: grid; gap: 12px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--td-component-border); }
+.cleanup-panel h3 { font-size: 15px; margin: 0; }
+.cleanup-doc-list { display: grid; gap: 10px; }
+.cleanup-doc-item { display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px; border: 1px solid var(--td-component-border); border-radius: 6px; cursor: pointer; }
+.cleanup-doc-item.is-deleted { opacity: 0.65; cursor: default; }
+.cleanup-doc-meta { display: grid; gap: 4px; min-width: 0; }
+.cleanup-doc-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.cleanup-options { display: grid; gap: 8px; }
 .review-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 .review-fields label { display: grid; gap: 6px; }
 .changed-notice { color: var(--td-warning-color); font-size: 13px; margin: 0; }

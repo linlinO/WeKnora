@@ -17,4 +17,6 @@ func RegisterAnswerFeedbackRoutes(r *gin.RouterGroup, h *handler.AnswerFeedbackH
 	admin.GET("/:id", g.FeedbackAdmin(), h.Detail)
 	admin.POST("/:id/reporter-name", g.FeedbackAdmin(), h.SetReporterName)
 	admin.POST("/:id/review", g.FeedbackAdmin(), h.Review)
+	admin.POST("/delete-knowledge", g.FeedbackAdmin(), h.DeleteKnowledgeBatch)
+	admin.POST("/:id/delete-knowledge", g.FeedbackAdmin(), h.DeleteReferencedKnowledge)
 }

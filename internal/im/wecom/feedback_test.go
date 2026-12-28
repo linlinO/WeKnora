@@ -98,3 +98,49 @@ func TestWeComFeedbackAttachedToFirstAndFinalFrames(t *testing.T) {
 		t.Fatal("new connection instance reused a historical stream ID")
 	}
 }
+
+func TestEnterChatSendsWelcomeFrame(t *testing.T) {
+	frames := make(chan wsFrame, 4)
+	upgrader := ws.Upgrader{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var f wsFrame
+		if conn.ReadJSON(&f) == nil {
+			frames <- f
+		}
+	}))
+	defer server.Close()
+	conn, _, err := ws.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c := &LongConnClient{conn: conn}
+	c.handleCallback(context.Background(), conn, wsFrame{
+		Cmd:     cmdEventCallback,
+		Headers: map[string]string{"req_id": "welcome-req-1"},
+		Body:    json.RawMessage(`{"msgid":"ev1","aibotid":"bot","chattype":"single","from":{"userid":"u1"},"msgtype":"event","event":{"eventtype":"enter_chat"}}`),
+	})
+	select {
+	case f := <-frames:
+		if f.Cmd != cmdWelcome {
+			t.Fatalf("got cmd %q, want %q", f.Cmd, cmdWelcome)
+		}
+		if f.Headers["req_id"] != "welcome-req-1" {
+			t.Fatalf("got req_id %q, want welcome-req-1", f.Headers["req_id"])
+		}
+		var body welcomeTextBody
+		if err := json.Unmarshal(f.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		if body.MsgType != "text" || !strings.Contains(body.Text.Content, "/clear") || !strings.Contains(body.Text.Content, "入库") {
+			t.Fatalf("unexpected welcome body: %s", f.Body)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing welcome frame")
+	}
+}

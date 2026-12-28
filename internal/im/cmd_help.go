@@ -45,6 +45,9 @@ func (c *HelpCommand) Execute(_ context.Context, _ *CommandContext, args []strin
 	for _, cmd := range cmds {
 		sb.WriteString(fmt.Sprintf("· `/%s` — %s\n", cmd.Name(), cmd.Description()))
 	}
+	sb.WriteString("\n**使用提示**\n")
+	sb.WriteString("· 群聊请 `@机器人` 提问；发 `/clear` 可清空上下文重新开始\n")
+	sb.WriteString("· 管理员私聊可发送 `入库`（或 `入库 子目录`）再发文件，或先发文件再回复 `入库`，将文档存入知识库\n")
 	sb.WriteString("\n发送 `/help <指令名>` 查看详细用法")
 	return &CommandResult{Content: sb.String()}, nil
 }

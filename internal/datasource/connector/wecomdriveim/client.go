@@ -28,6 +28,7 @@ type apiClient struct {
 	throttle                   func(context.Context) error
 	sleep                      func(context.Context, time.Duration) error
 	quotaExhausted             bool
+	docDailyQuotaExhausted     bool
 }
 
 var botLimiters sync.Map
@@ -52,7 +53,9 @@ func (e apiError) Error() string {
 	case 850003:
 		return "企业微信能力授权已过期或不可用（850003），请在所选机器人的授权管理中续期对应的微盘或文档读取能力"
 	case 640008:
-		return "企业微信暂不能读取此文件（640008）。请用机器人授权账号确认文件可打开，再重试；仍失败时需核查该文件的接口访问权限"
+		return "机器人创建者暂未加入该在线文档（640008），请用机器人授权账号在企业微信打开/加入文档后重试"
+	case 640459:
+		return "当前用户通过机器人获取在线文档内容已超过当日最大次数限制（640459），请次日配额重置后重试"
 	case 851008:
 		return "企业微信权限不足，请为所选机器人授权微盘搜索、读取文件及在线文档读取能力（851008）"
 	case 853004:
@@ -141,14 +144,23 @@ func (c *apiClient) call(ctx context.Context, path string, payload any, out any)
 	}
 	var err error
 	refreshed, retries := false, 0
+	isDocRead := path == "/doc/contents/get" || path == "/smartpage/pages/get"
 	for {
 		if c.quotaExhausted {
 			err = apiError{850005}
 			break
 		}
+		if isDocRead && c.docDailyQuotaExhausted {
+			err = apiError{640459}
+			break
+		}
 		err = c.invoke(ctx, path, payload, out)
 		var ae apiError
 		if !errors.As(err, &ae) {
+			break
+		}
+		if ae.code == 640459 && isDocRead {
+			c.docDailyQuotaExhausted = true
 			break
 		}
 		if ae.code == 853004 && !refreshed {

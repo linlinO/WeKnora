@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/im"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -35,6 +36,7 @@ const (
 	cmdMsgCallback   = "aibot_msg_callback"
 	cmdEventCallback = "aibot_event_callback"
 	cmdResponse      = "aibot_respond_msg"
+	cmdWelcome       = "aibot_respond_welcome_msg"
 
 	defaultHeartbeatInterval    = 30 * time.Second
 	defaultReconnectBaseDelay   = 1 * time.Second
@@ -267,6 +269,39 @@ func (c *LongConnClient) SendReply(ctx context.Context, incoming *im.IncomingMes
 
 	err = c.writeJSON(frame)
 	logger.Infof(ctx, "[WeCom] Reply frame: chat_type=%s req_id=%s stream_id=%s finish=true feedback=%t bytes=%d sent=%t", incoming.ChatType, reqID, streamID, body.Stream.Feedback != nil, len(reply.Content), err == nil)
+	return err
+}
+
+const defaultWelcomeContent = "你好！我是知识库问答助手，直接发消息即可提问（支持最近 10 轮多轮对话）。\n\n" +
+	"常用指令：\n" +
+	"· /clear — 清空对话上下文，开启全新话题\n" +
+	"· /stop — 中止当前正在生成的回答\n" +
+	"· /search <关键词> — 直接检索知识库原文片段\n" +
+	"· /info — 查看当前智能体与挂载的知识库\n" +
+	"· /help — 查看完整使用说明\n\n" +
+	"提示：群聊中请 @我 提问（发「@我 /clear」清空群上下文）；管理员私聊发送「入库」再发文件（或先发文件再回复「入库」）可将文档存入知识库。"
+
+type welcomeTextBody struct {
+	MsgType string `json:"msgtype"`
+	Text    struct {
+		Content string `json:"content"`
+	} `json:"text"`
+}
+
+func (c *LongConnClient) sendWelcomeMsg(ctx context.Context, reqID string) error {
+	body := welcomeTextBody{MsgType: "text"}
+	body.Text.Content = defaultWelcomeContent
+	bodyBytes, err := json.Marshal(body)
+	if err != nil {
+		return fmt.Errorf("marshal welcome body: %w", err)
+	}
+	frame := wsFrame{
+		Cmd:     cmdWelcome,
+		Headers: map[string]string{"req_id": reqID},
+		Body:    bodyBytes,
+	}
+	err = c.writeJSON(frame)
+	logger.Infof(ctx, "[WeCom] Welcome frame: req_id=%s bytes=%d sent=%t", reqID, len(body.Text.Content), err == nil)
 	return err
 }
 
@@ -567,6 +602,18 @@ func (c *LongConnClient) handleCallback(ctx context.Context, conn *ws.Conn, fram
 			if err := c.handler(ctx, incoming); err != nil {
 				logger.Errorf(ctx, "[WeCom] Feedback callback failed: %v", err)
 			}
+		case "enter_chat":
+			reqID := ""
+			if frame.Headers != nil {
+				reqID = frame.Headers["req_id"]
+			}
+			if reqID == "" {
+				logger.Warnf(ctx, "[WeCom] enter_chat event missing req_id")
+				return
+			}
+			if err := c.sendWelcomeMsg(ctx, reqID); err != nil {
+				logger.Warnf(ctx, "[WeCom] Failed to send welcome message: %v", err)
+			}
 		default:
 			logger.Infof(ctx, "[WeCom] Ignoring event type: %s", msg.Event.EventType)
 		}
@@ -816,6 +863,18 @@ func stripAtMentionBasic(content string) string {
 	if idx := strings.Index(content, "  "); idx > 0 {
 		return strings.TrimSpace(content[idx+2:])
 	}
+	// If the first @token already contains non-ASCII characters (e.g. Chinese
+	// bot name "@小济 R5设备路径 怎么刷新?"), stop at the first space/U+2005 so an
+	// ASCII-prefixed query ("R5...") is never swallowed as part of the bot name.
+	if firstSpace := strings.IndexAny(content, " \u2005"); firstSpace > 1 {
+		token := content[1:firstSpace]
+		for i := 0; i < len(token); i++ {
+			if token[i] >= 0x80 {
+				_, size := utf8.DecodeRuneInString(content[firstSpace:])
+				return strings.TrimSpace(content[firstSpace+size:])
+			}
+		}
+	}
 	// Heuristic: bot names are ASCII words; user content starts with "/"
 	// or non-ASCII (CJK). Scan for the transition.
 	for i := 1; i < len(content); i++ {
@@ -826,8 +885,9 @@ func stripAtMentionBasic(content string) string {
 		}
 	}
 	// Fallback: strip first @word.
-	if idx := strings.Index(content, " "); idx > 0 {
-		return strings.TrimSpace(content[idx+1:])
+	if idx := strings.IndexAny(content, " \u2005"); idx > 0 {
+		_, size := utf8.DecodeRuneInString(content[idx:])
+		return strings.TrimSpace(content[idx+size:])
 	}
 	return content
 }
@@ -856,8 +916,11 @@ func (c *LongConnClient) stripAtMention(content string) string {
 	// Strategy 2: cached/configured bot name with word-boundary check.
 	if name, _ := c.botDisplayName.Load().(string); name != "" {
 		prefix := "@" + name
-		if strings.HasPrefix(content, prefix) && (len(content) == len(prefix) || content[len(prefix)] == ' ') {
-			return strings.TrimSpace(content[len(prefix):])
+		if strings.HasPrefix(content, prefix) {
+			rest := content[len(prefix):]
+			if rest == "" || rest[0] == ' ' || strings.HasPrefix(rest, "\u2005") {
+				return strings.TrimSpace(strings.TrimPrefix(rest, "\u2005"))
+			}
 		}
 	}
 
