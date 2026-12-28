@@ -31,6 +31,9 @@ func (c *Config) ResolveCustomAgentPrompts(agent *types.CustomAgent) (system, co
 		list = c.PromptTemplates.AgentSystemPrompt
 	}
 	system = resolve(system, agent.Config.SystemPromptID, list)
+	if system == "" && agent.Config.SystemPromptID != "" {
+		system = resolve(system, agent.Config.SystemPromptID, c.PromptTemplates.OpsPrompts)
+	}
 	context = resolve(context, agent.Config.ContextTemplateID, c.PromptTemplates.ContextTemplate)
 	return
 }

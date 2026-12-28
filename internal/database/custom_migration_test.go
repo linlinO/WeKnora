@@ -24,7 +24,7 @@ func TestRunCustomMigrationsAfterUpstreamSQLite(t *testing.T) {
 	var customVersion uint
 	var customDirty bool
 	require.NoError(t, db.QueryRow("SELECT version, dirty FROM custom_schema_migrations").Scan(&customVersion, &customDirty))
-	require.Equal(t, uint(10), customVersion)
+	require.Equal(t, uint(14), customVersion)
 	require.False(t, customDirty)
 
 	for _, tbl := range []string{
@@ -39,6 +39,15 @@ func TestRunCustomMigrationsAfterUpstreamSQLite(t *testing.T) {
 		"qa_clarification_states",
 		"ops_tenant_settings",
 		"ops_incident_contexts",
+		"effective_config_snapshots",
+		"evaluation_tasks",
+		"agent_eval_runs",
+		"agent_eval_case_results",
+		"model_profiles",
+		"model_profile_revisions",
+		"retrieval_profiles",
+		"retrieval_profile_revisions",
+		"channel_context_states",
 	} {
 		var count int
 		require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", tbl).Scan(&count))

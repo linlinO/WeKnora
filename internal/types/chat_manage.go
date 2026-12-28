@@ -19,6 +19,7 @@ type PipelineRequest struct {
 	KnowledgeOnly    bool          `json:"knowledge_only"`
 	OpsMode          string        `json:"-"`
 	RelaxQAGuard     bool          `json:"-"`
+	BoundaryStrategy string        `json:"-"`
 	KnowledgeBaseIDs []string      `json:"knowledge_base_ids"`
 	KnowledgeIDs     []string      `json:"knowledge_ids,omitempty"`
 	SearchTargets    SearchTargets `json:"-"`
@@ -353,6 +354,7 @@ func (c *ChatManage) Clone() *ChatManage {
 			KnowledgeOnly:            c.KnowledgeOnly,
 			OpsMode:                  c.OpsMode,
 			RelaxQAGuard:             c.RelaxQAGuard,
+			BoundaryStrategy:         c.BoundaryStrategy,
 			KnowledgeIDs:             knowledgeIDs,
 			SearchTargets:            searchTargets,
 			VectorThreshold:          c.VectorThreshold,

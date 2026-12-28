@@ -1608,11 +1608,11 @@ func (s *agentService) registerTools(
 
 		case tools.ToolShellExec, tools.ToolReadFile, tools.LegacyToolReadSkill, tools.LegacyToolExecuteSkillScript,
 			tools.ToolListSandboxFiles, tools.LegacyToolReadSandboxFile, tools.ToolWriteSandboxFile,
-			tools.ToolEditSandboxFile, tools.ToolRequestSecureForm, tools.ToolBrowserFillSecret:
-			// Bound to the resolved sandbox manager in registerSandboxFileTools
-			// / registerSandboxShellIfAllowed / initializeSkillsManager.
-			// Listing them here would warn "Unknown tool: shell_exec" on every
-			// skill install, then register the real tool a few lines later.
+			tools.ToolEditSandboxFile, tools.ToolRequestSecureForm, tools.ToolBrowserFillSecret,
+			tools.ToolOpsPreflightTriage, tools.ToolOpsReadonlySSH, tools.ToolOpsReportKBConflict:
+			// Bound to the resolved sandbox manager or ops-inspect preconditions
+			// in registerSandboxFileTools / registerSandboxShellIfAllowed /
+			// initializeSkillsManager / registerOpsInspectTools.
 			continue
 
 		default:

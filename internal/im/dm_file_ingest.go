@@ -295,6 +295,9 @@ func (s *Service) handleDMFileIngest(
 	if msg == nil || msg.ChatType != ChatTypeDirect {
 		return false, nil
 	}
+	if !effectiveAutoIngestFiles(channel, customAgent) {
+		return false, nil
+	}
 
 	userKey := fmt.Sprintf("%s:%s:%s", channel.ID, msg.Platform, msg.UserID)
 	mgr := s.fileIngestManager()

@@ -181,8 +181,18 @@ type sessionService struct {
 	// session's directory from the shared machine. Nil (Lite, host, or no
 	// remote resolver) keeps the historical delete path and writes no
 	// allocation rows.
-	workspaceCleaner *sandboxalloc.WorkspaceCleaner
-	background       *BackgroundWork
+	workspaceCleaner    *sandboxalloc.WorkspaceCleaner
+	background          *BackgroundWork
+	agentProfileService interfaces.AgentProfileService
+}
+
+// SetAgentProfileService injects the Phase 3 versioned ModelProfile / RetrievalProfile service
+// for Dual-Read resolution during AgentQA and KnowledgeQA turns.
+func (s *sessionService) SetAgentProfileService(svc interfaces.AgentProfileService) {
+	if s == nil {
+		return
+	}
+	s.agentProfileService = svc
 }
 
 // NewSessionService creates a new session service instance with all required dependencies

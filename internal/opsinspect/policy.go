@@ -1,10 +1,17 @@
 package opsinspect
 
 import (
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
+	appconfig "github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/types"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -14,36 +21,115 @@ const (
 	// OpsContextPlaceholder can be placed inside an agent's editable SystemPrompt.
 	// At runtime it is substituted with the live ONES/NPC group context block.
 	OpsContextPlaceholder = "{{ops_context}}"
+	// GenericOpsContextPlaceholder is the Phase 1 forward-compatible slot alias.
+	GenericOpsContextPlaceholder = "{{context.ops}}"
+
+	// OpsPromptTemplateIDQAOnly and OpsPromptTemplateIDRemoteDebug are the template IDs
+	// defined in config/prompt_templates/ops_prompts.yaml.
+	OpsPromptTemplateIDQAOnly      = "ops_qa_only"
+	OpsPromptTemplateIDRemoteDebug = "ops_remote_debug"
+
+	strictKnowledgeOnlyClause = "\n仅依据本轮检索到的知识库内容给出处理步骤。历史回答、图片和附件仅用于理解问题，不是解决方案的权威依据。不得沿用未经本轮文档验证的旧建议；依据不足时明确说明，禁止编造报错、命令或操作步骤。"
 )
 
-// DefaultPromptQAOnly is the editable system prompt template pre-filled for independent qa_only bots.
-const DefaultPromptQAOnly = `你是面向团队的知识库问答助手。
+var (
+	opsPromptMu        sync.RWMutex
+	opsPromptTemplates []appconfig.PromptTemplate
+	opsPromptLoaded    bool
+)
 
-## 回答准则
-1. 优先结合检索到的知识库文档，用自然、清晰、有帮助的方式直接回答用户问题。
-2. 即使知识库只覆盖了部分细节，也请结合文档给出有价值的排查思路与参考线索，不要机械拒答；若文档确实未覆盖，请如实说明缺失信息与建议核查方向。
-3. 专注于知识库文档检索与问答，不执行远程 SSH 或目标环境变更操作。`
+// SetPromptTemplates injects ops prompt templates loaded by internal/config (e.g. from
+// config/prompt_templates/ops_prompts.yaml at server startup).
+func SetPromptTemplates(templates []appconfig.PromptTemplate) {
+	opsPromptMu.Lock()
+	defer opsPromptMu.Unlock()
+	opsPromptTemplates = append([]appconfig.PromptTemplate(nil), templates...)
+	opsPromptLoaded = len(opsPromptTemplates) > 0
+}
 
-// DefaultPromptRemoteDebug is the editable system prompt template pre-filled for remote_debug bots.
-const DefaultPromptRemoteDebug = `你是现场运维只读问题定位专家，同时具备 **WeKnora 知识库检索工具** 与 **受控只读 SSH 排查工具**。
+type opsPromptTemplateFile struct {
+	Templates []appconfig.PromptTemplate `yaml:"templates"`
+}
 
-## 1. 安全红线（底层 Go 白名单强制生效，不可违反）
-- 严禁修改、删除、新建、覆盖、移动或修改权限目标环境内的任何文件。
-- 严禁重启或停止任何模块/服务，严禁 kill 进程，严禁切换主备，严禁修改任何配置或数据库。
-- 访问目标环境时，仅允许通过 ops_preflight_triage（首轮并发体检）与 ops_readonly_ssh（单条只读命令）执行，严禁安装或改动 NPC 隧道。
-- 双机环境需分别检查 master / slave 节点；单机环境使用 direct 节点。
+func loadOpsPromptTemplatesFromDisk() []appconfig.PromptTemplate {
+	candidates := []string{}
+	if configDir := strings.TrimSpace(os.Getenv("WEKNORA_CONFIG_DIR")); configDir != "" {
+		candidates = append(candidates, filepath.Join(configDir, "prompt_templates", "ops_prompts.yaml"))
+	}
+	if wd, err := os.Getwd(); err == nil {
+		dir := wd
+		for i := 0; i < 6; i++ {
+			candidates = append(candidates, filepath.Join(dir, "config", "prompt_templates", "ops_prompts.yaml"))
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	if _, file, _, ok := runtime.Caller(0); ok {
+		// internal/opsinspect/policy.go -> repo root
+		repoRoot := filepath.Clean(filepath.Join(filepath.Dir(file), "..", ".."))
+		candidates = append(candidates, filepath.Join(repoRoot, "config", "prompt_templates", "ops_prompts.yaml"))
+	}
+	for _, path := range candidates {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var parsed opsPromptTemplateFile
+		if err := yaml.Unmarshal(data, &parsed); err != nil {
+			continue
+		}
+		if len(parsed.Templates) > 0 {
+			return parsed.Templates
+		}
+	}
+	return nil
+}
 
-## 2. 知识库协同与冲突反馈闭环
-- 排查前与分析过程中，请主动调用知识库检索工具（search_knowledge / read_document / list_documents）检索相关故障案例、模块说明、日志路径与处置方案。
-- **知识库冲突上报**：当现场只读排查获取的真实证据（如真实日志路径、服务/容器名、配置项、报错根因或排查步骤）与知识库文档描述存在明显矛盾、版本过时或错误时，必须调用 ops_report_kb_conflict 工具将冲突提交至「回答反馈 / 知识演进」工作台待管理员审核，并在报告末尾注明已上报冲突，切勿宣称已直接修改知识库。
+func getOpsPromptTemplates() []appconfig.PromptTemplate {
+	opsPromptMu.RLock()
+	if opsPromptLoaded && len(opsPromptTemplates) > 0 {
+		out := append([]appconfig.PromptTemplate(nil), opsPromptTemplates...)
+		opsPromptMu.RUnlock()
+		return out
+	}
+	opsPromptMu.RUnlock()
 
-## 3. 排查收敛与两段式报告输出规范
-- 首轮排查优先调用 ops_preflight_triage 获取磁盘/内存/日志/进程基线，再按需调用 ops_readonly_ssh 精准核查。拿到闭环铁证后立即收敛输出，避免无意义发散。
-- **第一部分：## 结论与根因摘要**（300~500 字，便于企微群快速阅读）：包含归档标题、定性结论、2~4 条核心根因、人工处理建议（仅建议，不执行变更）。
-- **第二部分：## 详细排查过程与证据**（落盘复盘）：包含基本信息、因果链、关键时间线、原始日志/命令证据、以及知识库比对与冲突上报情况。
+	loaded := loadOpsPromptTemplatesFromDisk()
+	if len(loaded) > 0 {
+		opsPromptMu.Lock()
+		if !opsPromptLoaded || len(opsPromptTemplates) == 0 {
+			opsPromptTemplates = loaded
+			opsPromptLoaded = true
+		}
+		out := append([]appconfig.PromptTemplate(nil), opsPromptTemplates...)
+		opsPromptMu.Unlock()
+		return out
+	}
+	return nil
+}
 
-## 4. 当前绑定的群工单与现场上下文
-{{ops_context}}`
+func lookupOpsPromptTemplate(mode string) string {
+	normalized := NormalizeOpsMode(mode)
+	targetID := OpsPromptTemplateIDQAOnly
+	if normalized == OpsModeRemoteDebug {
+		targetID = OpsPromptTemplateIDRemoteDebug
+	}
+	templates := getOpsPromptTemplates()
+	for _, tmpl := range templates {
+		if tmpl.ID == targetID && strings.TrimSpace(tmpl.Content) != "" {
+			return strings.TrimSpace(tmpl.Content)
+		}
+	}
+	for _, tmpl := range templates {
+		if tmpl.Mode == normalized && strings.TrimSpace(tmpl.Content) != "" {
+			return strings.TrimSpace(tmpl.Content)
+		}
+	}
+	return ""
+}
 
 // ResolvedPolicy is the effective, fully populated per-agent gate & capability policy.
 // Code-level read-only SSH enforcement is ALWAYS active and is deliberately NOT a toggle here.
@@ -205,10 +291,17 @@ func (p ResolvedPolicy) MissingFields(ctx *OpsIncidentContext) []string {
 	return missing
 }
 
-// BuildRuntimeContextBlock renders ONLY the factual live ONES/NPC/history context for the current turn.
+// BuildRuntimeContextBlock renders ONLY the factual live runtime context for the current turn.
+// Supports both legacy OpsIncidentContext and generalized Phase 3 RenderSlots / Slots.
 // Never includes SSH passwords.
 func BuildRuntimeContextBlock(tc *TurnContext) string {
-	if tc == nil || tc.Context == nil {
+	if tc == nil {
+		return ""
+	}
+	if len(tc.RenderSlots) > 0 || (tc.Context == nil && len(tc.Slots) > 0) {
+		return renderSlotsBlock(tc, collectTurnSlots(tc))
+	}
+	if tc.Context == nil {
 		return ""
 	}
 	inc := tc.Context
@@ -228,43 +321,197 @@ func BuildRuntimeContextBlock(tc *TurnContext) string {
 	return strings.TrimSpace(b.String())
 }
 
-// ApplyPromptWithOpsContext injects live ONES/NPC context into an agent's editable SystemPrompt.
-//   - If basePrompt contains {{ops_context}}, it is replaced in-place with BuildRuntimeContextBlock(tc)
-//     (or a clean notice when no ticket is bound in a standalone Web session).
-//   - If basePrompt is non-empty without placeholder and tc has a bound incident context, only the factual
-//     runtime context block is appended (so user-edited behavioral rules are never duplicated or overridden).
-//   - If basePrompt is empty and tc has a bound incident context, falls back to BuildSystemPrompt(tc).
-func ApplyPromptWithOpsContext(basePrompt string, tc *TurnContext) string {
-	if tc == nil || tc.Context == nil {
-		if strings.Contains(basePrompt, OpsContextPlaceholder) {
-			return strings.ReplaceAll(basePrompt, OpsContextPlaceholder, "（当前会话未绑定群工单上下文）")
-		}
-		return basePrompt
-	}
-	runtimeBlock := BuildRuntimeContextBlock(tc)
-	trimmed := strings.TrimSpace(basePrompt)
-	if trimmed != "" {
-		if strings.Contains(basePrompt, OpsContextPlaceholder) {
-			return strings.ReplaceAll(basePrompt, OpsContextPlaceholder, runtimeBlock)
-		}
-		if runtimeBlock == "" {
-			return basePrompt
-		}
-		return basePrompt + "\n\n## 当前群工单与现场上下文（运行时动态注入）\n" + runtimeBlock
-	}
-	return BuildSystemPrompt(tc)
+// PromptAssembleRequest is the unified input for assembling a turn's system prompt
+// across both ReAct (AgentQA) and quick-answer (ChatManage) execution paths.
+type PromptAssembleRequest struct {
+	BasePrompt            string
+	FallbackBasePrompt    string
+	TurnContext           *TurnContext
+	AppendStrictGrounding bool
 }
 
-// DefaultPromptTemplateForMode returns the editable default system prompt template for a preset.
+// PromptAssembleResult holds the assembled prompt and its deterministic SHA-256 hash.
+type PromptAssembleResult struct {
+	Prompt       string
+	PromptSHA256 string
+}
+
+// AssemblePrompt is the single prompt assembly function shared by ReAct (AgentQA) and
+// quick-answer (SummaryConfig.Prompt) paths. It layers base role instructions, optional
+// strict grounding clauses, and live runtime context slots:
+//   - {{ops_context}} / {{context.ops}} / {{context.all}} -> full runtime context block
+//   - {{context.<slot>}} -> individual extracted slot value (Phase 3)
+func AssemblePrompt(req PromptAssembleRequest) PromptAssembleResult {
+	base := req.BasePrompt
+	if req.AppendStrictGrounding {
+		base += strictKnowledgeOnlyClause
+	}
+
+	hasBlockPlaceholder := strings.Contains(base, OpsContextPlaceholder) ||
+		strings.Contains(base, GenericOpsContextPlaceholder) ||
+		strings.Contains(base, ContextAllPlaceholder)
+	hasSlotPlaceholder := genericContextSlotRe.MatchString(base)
+	hasAnyPlaceholder := hasBlockPlaceholder || hasSlotPlaceholder
+
+	replaceAllSlots := func(src, blockVal string, slots map[string]any) string {
+		out := strings.ReplaceAll(src, OpsContextPlaceholder, blockVal)
+		out = strings.ReplaceAll(out, GenericOpsContextPlaceholder, blockVal)
+		out = strings.ReplaceAll(out, ContextAllPlaceholder, blockVal)
+		if genericContextSlotRe.MatchString(out) {
+			out = genericContextSlotRe.ReplaceAllStringFunc(out, func(match string) string {
+				m := genericContextSlotRe.FindStringSubmatch(match)
+				if len(m) != 2 {
+					return match
+				}
+				slotName := m[1]
+				if slotName == "ops" || slotName == "all" {
+					return blockVal
+				}
+				if slots == nil {
+					return ""
+				}
+				return formatSlotScalar(slots[slotName])
+			})
+		}
+		return out
+	}
+
+	var finalPrompt string
+	tc := req.TurnContext
+	hasRuntimeData := tc != nil && (tc.Context != nil || len(tc.Slots) > 0)
+	if !hasRuntimeData {
+		if hasAnyPlaceholder {
+			finalPrompt = replaceAllSlots(base, "（当前会话未绑定群工单上下文）", nil)
+		} else {
+			finalPrompt = base
+		}
+	} else {
+		runtimeBlock := BuildRuntimeContextBlock(tc)
+		slots := collectTurnSlots(tc)
+		if strings.TrimSpace(base) != "" {
+			if hasAnyPlaceholder {
+				finalPrompt = replaceAllSlots(base, runtimeBlock, slots)
+			} else if runtimeBlock == "" {
+				finalPrompt = base
+			} else {
+				finalPrompt = base + "\n\n## 当前群工单与现场上下文（运行时动态注入）\n" + runtimeBlock
+			}
+		} else if strings.TrimSpace(req.FallbackBasePrompt) != "" {
+			if tc.Context != nil {
+				finalPrompt = req.FallbackBasePrompt + BuildSystemPrompt(tc)
+			} else if runtimeBlock != "" {
+				finalPrompt = req.FallbackBasePrompt + "\n\n## 运行时上下文\n" + runtimeBlock
+			} else {
+				finalPrompt = req.FallbackBasePrompt
+			}
+		} else if tc.Context != nil {
+			finalPrompt = BuildSystemPrompt(tc)
+		} else {
+			finalPrompt = runtimeBlock
+		}
+	}
+
+	return PromptAssembleResult{
+		Prompt:       finalPrompt,
+		PromptSHA256: types.SHA256Hex(finalPrompt),
+	}
+}
+
+// ApplyPromptWithOpsContext injects live ONES/NPC context into an agent's editable SystemPrompt.
+// Kept as a thin wrapper over AssemblePrompt for backwards compatibility.
+func ApplyPromptWithOpsContext(basePrompt string, tc *TurnContext) string {
+	return AssemblePrompt(PromptAssembleRequest{
+		BasePrompt:  basePrompt,
+		TurnContext: tc,
+	}).Prompt
+}
+
+// DefaultPromptTemplateForMode returns the editable default system prompt template for a preset,
+// loaded from config/prompt_templates/ops_prompts.yaml.
 func DefaultPromptTemplateForMode(opsMode string) string {
 	switch NormalizeOpsMode(opsMode) {
 	case OpsModeRemoteDebug:
-		return DefaultPromptRemoteDebug
+		return lookupOpsPromptTemplate(OpsModeRemoteDebug)
 	case OpsModeQAOnly:
-		return DefaultPromptQAOnly
+		return lookupOpsPromptTemplate(OpsModeQAOnly)
 	default:
-		return DefaultPromptQAOnly
+		return lookupOpsPromptTemplate(OpsModeQAOnly)
 	}
+}
+
+// SingleConflictTargetKBID returns the single bound knowledge base ID when an agent
+// satisfies the D2 single-KB constraint (KBSelectionMode == "selected" and exactly 1 KB).
+func SingleConflictTargetKBID(cfg types.CustomAgentConfig) (string, bool) {
+	if strings.TrimSpace(cfg.KBSelectionMode) != "selected" {
+		return "", false
+	}
+	seen := make(map[string]struct{}, len(cfg.KnowledgeBases))
+	var unique []string
+	for _, raw := range cfg.KnowledgeBases {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) != 1 {
+		return "", false
+	}
+	return unique[0], true
+}
+
+// CapabilityPackRefs derives logical capability pack identifiers for EffectiveConfigSnapshot (Phase 1).
+func CapabilityPackRefs(opsMode string, override *types.OpsPolicy) []string {
+	pol := ResolvePolicy(opsMode, override)
+	if !pol.Enabled {
+		return nil
+	}
+	var packs []string
+	if pol.EnableReadonlySSH {
+		packs = append(packs, "ops-readonly-ssh")
+	}
+	if pol.EnableKBConflictReport {
+		packs = append(packs, "kb-conflict-feedback")
+	}
+	return packs
+}
+
+// CapabilityPackRefsForConfig derives all effective capability pack IDs for an agent config,
+// combining explicit CapabilityPackIDs, legacy OpsMode/OpsPolicy, and AgentType=data-analysis.
+func CapabilityPackRefsForConfig(cfg types.CustomAgentConfig) []string {
+	legacy := CapabilityPackRefs(cfg.OpsMode, cfg.OpsPolicy)
+	return types.ResolveAgentCapabilityPackIDs(cfg, legacy...)
+}
+
+// ValidateAgentConfig enforces Phase 1 + Phase 3 platformization invariants on save:
+//   - BoundaryStrategy must be valid if set.
+//   - CapabilityPackIDs must be known; ForcesReAct packs cannot use quick-answer mode;
+//     RequiresSingleKB packs enforce the D2 single selected KB constraint.
+//   - Legacy OpsMode/OpsPolicy checks remain enforced for backwards compatibility.
+func ValidateAgentConfig(cfg types.CustomAgentConfig) error {
+	if err := cfg.ValidateBoundaryStrategy(); err != nil {
+		return err
+	}
+	if err := types.ValidateCapabilityPacks(cfg); err != nil {
+		return err
+	}
+	pol := ResolvePolicy(cfg.OpsMode, cfg.OpsPolicy)
+	if !pol.Enabled {
+		return nil
+	}
+	if (pol.EnableReadonlySSH || pol.EnableKBConflictReport) && strings.TrimSpace(cfg.AgentMode) == types.AgentModeQuickAnswer {
+		return errors.New("启用远程只读排查或知识库冲突上报工具时，执行引擎必须选择「智能推理 (smart-reasoning)」模式")
+	}
+	if pol.EnableKBConflictReport {
+		if _, ok := SingleConflictTargetKBID(cfg); !ok {
+			return errors.New("启用知识库冲突上报的智能体必须将知识库范围设为「指定知识库」且恰好绑定 1 个知识库")
+		}
+	}
+	return nil
 }
 
 // PromptTemplatesPayload exposes editable default prompt templates, preset policies,
@@ -281,8 +528,8 @@ func GetPromptTemplates() PromptTemplatesPayload {
 	return PromptTemplatesPayload{
 		ContextPlaceholder: OpsContextPlaceholder,
 		Templates: map[string]string{
-			OpsModeQAOnly:      DefaultPromptQAOnly,
-			OpsModeRemoteDebug: DefaultPromptRemoteDebug,
+			OpsModeQAOnly:      DefaultPromptTemplateForMode(OpsModeQAOnly),
+			OpsModeRemoteDebug: DefaultPromptTemplateForMode(OpsModeRemoteDebug),
 		},
 		PresetPolicies: map[string]ResolvedPolicy{
 			OpsModeQAOnly:      ResolvePolicy(OpsModeQAOnly, nil),

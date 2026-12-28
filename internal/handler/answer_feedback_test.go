@@ -45,6 +45,17 @@ func answerFeedbackTestDB(t *testing.T) *gorm.DB {
 			t.Fatal(err)
 		}
 	}
+	for _, ddl := range []string{
+		"ALTER TABLE answer_feedback ADD COLUMN review_verdict TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE answer_feedback ADD COLUMN verdict_note TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE answer_feedback ADD COLUMN verdict_by TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE answer_feedback ADD COLUMN verdict_at DATETIME",
+		"ALTER TABLE answer_feedback ADD COLUMN config_sha256 TEXT NOT NULL DEFAULT ''",
+	} {
+		if err := db.Exec(ddl).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := db.AutoMigrate(&types.Message{}, &types.User{}); err != nil {
 		t.Fatal(err)
 	}

@@ -33,3 +33,13 @@ type DatasetService interface {
 	// GetDatasetByID retrieves QA pairs from dataset by ID
 	GetDatasetByID(ctx context.Context, datasetID string) ([]*types.QAPair, error)
 }
+
+// AgentEvalService defines operations for Agent-level evaluation runs,
+// orthogonal override experiments, and Pareto comparisons (Phase 2).
+type AgentEvalService interface {
+	StartRun(ctx context.Context, req *types.AgentEvalRunRequest) (*types.AgentEvalRun, error)
+	RunSync(ctx context.Context, req *types.AgentEvalRunRequest) (*types.AgentEvalRunDetail, error)
+	ListRuns(ctx context.Context, filter types.AgentEvalListFilter) ([]*types.AgentEvalRun, int64, error)
+	GetRunDetail(ctx context.Context, runID string) (*types.AgentEvalRunDetail, error)
+	CompareRuns(ctx context.Context, runIDs []string) (*types.AgentEvalCompareResponse, error)
+}

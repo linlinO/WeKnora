@@ -448,6 +448,8 @@ type PromptTemplatesConfig struct {
 	GenerateQuestions     []PromptTemplate `yaml:"generate_questions"     json:"generate_questions,omitempty"`
 	// IntentPrompts holds per-intent system prompt overrides (template ID = intent value).
 	IntentPrompts []PromptTemplate `yaml:"intent_prompts" json:"intent_prompts,omitempty"`
+	// OpsPrompts holds editable default system prompt templates for ops-inspection bots.
+	OpsPrompts []PromptTemplate `yaml:"ops_prompts" json:"ops_prompts,omitempty"`
 }
 
 // DefaultTemplate returns the first template marked as default in the list,
@@ -1175,6 +1177,7 @@ func FindTemplateByID(pt *PromptTemplatesConfig, id string) *PromptTemplate {
 		pt.GraphExtraction,
 		pt.GenerateQuestions,
 		pt.IntentPrompts,
+		pt.OpsPrompts,
 	} {
 		for i := range list {
 			if list[i].ID == id {
@@ -1227,6 +1230,7 @@ func loadPromptTemplates(configDir string) (*PromptTemplatesConfig, error) {
 		"graph_extraction.yaml":        &config.GraphExtraction,
 		"generate_questions.yaml":      &config.GenerateQuestions,
 		"intent_prompts.yaml":          &config.IntentPrompts,
+		"ops_prompts.yaml":             &config.OpsPrompts,
 	}
 
 	// 加载每个模板文件

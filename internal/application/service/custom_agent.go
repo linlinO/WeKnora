@@ -11,6 +11,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/access"
 	"github.com/Tencent/WeKnora/internal/application/repository"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/opsinspect"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
 	"github.com/google/uuid"
@@ -107,6 +108,9 @@ func (s *customAgentService) CreateAgent(ctx context.Context, agent *types.Custo
 	// Set defaults
 	agent.EnsureCreationDefaults()
 	if err := agent.Config.QuestionSuggestions.Validate(); err != nil {
+		return nil, err
+	}
+	if err := opsinspect.ValidateAgentConfig(agent.Config); err != nil {
 		return nil, err
 	}
 
@@ -313,6 +317,9 @@ func (s *customAgentService) UpdateAgent(
 	if err := existingAgent.Config.QuestionSuggestions.Validate(); err != nil {
 		return nil, err
 	}
+	if err := opsinspect.ValidateAgentConfig(existingAgent.Config); err != nil {
+		return nil, err
+	}
 
 	logger.Infof(ctx, "Updating custom agent, ID: %s, name: %s", agent.ID, agent.Name)
 
@@ -379,6 +386,9 @@ func (s *customAgentService) updateBuiltinAgent(ctx context.Context, agent *type
 		if err := existingAgent.Config.QuestionSuggestions.Validate(); err != nil {
 			return nil, err
 		}
+		if err := opsinspect.ValidateAgentConfig(existingAgent.Config); err != nil {
+			return nil, err
+		}
 
 		logger.Infof(ctx, "Updating built-in agent config, ID: %s", agent.ID)
 
@@ -408,6 +418,9 @@ func (s *customAgentService) updateBuiltinAgent(ctx context.Context, agent *type
 	}
 	newAgent.EnsureDefaults()
 	if err := newAgent.Config.QuestionSuggestions.Validate(); err != nil {
+		return nil, err
+	}
+	if err := opsinspect.ValidateAgentConfig(newAgent.Config); err != nil {
 		return nil, err
 	}
 

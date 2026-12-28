@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Tencent/WeKnora/internal/types"
 )
 
 var unsafePathRe = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]+`)
@@ -54,25 +56,28 @@ type TicketSessionLink struct {
 // IncidentFileSnapshot is stored in <root>/<project>/<ticket>/incident.json.
 // SSH passwords are NEVER written to this file.
 type IncidentFileSnapshot struct {
-	TenantID         uint64              `json:"tenant_id"`
-	ChatID           string              `json:"chat_id"`
-	ProjectName      string              `json:"project_name"`
-	TicketNo         string              `json:"ticket_no"`
-	GroupName        string              `json:"group_name,omitempty"`
-	ONES             ONESInfo            `json:"ones"`
-	Endpoint         string              `json:"endpoint,omitempty"`
-	AccessViaNPC     bool                `json:"access_via_npc,omitempty"`
-	DeployMode       string              `json:"deploy_mode,omitempty"`
-	Modules          []string            `json:"modules,omitempty"`
-	DeviceOrPoint    string              `json:"device_or_point,omitempty"`
-	Problem          string              `json:"problem,omitempty"`
-	Requirement      string              `json:"requirement,omitempty"`
-	ExtraNotes       []string            `json:"extra_notes,omitempty"`
-	LastCommands     []string            `json:"last_commands,omitempty"`
-	RoundCount       int                 `json:"round_count"`
-	WorkspaceRelPath string              `json:"workspace_rel_path"`
-	SessionLinks     []TicketSessionLink `json:"session_links,omitempty"`
-	UpdatedAt        string              `json:"updated_at"`
+	TenantID         uint64                     `json:"tenant_id"`
+	ChatID           string                     `json:"chat_id"`
+	ProjectName      string                     `json:"project_name"`
+	TicketNo         string                     `json:"ticket_no"`
+	GroupName        string                     `json:"group_name,omitempty"`
+	ONES             ONESInfo                   `json:"ones"`
+	Endpoint         string                     `json:"endpoint,omitempty"`
+	AccessViaNPC     bool                       `json:"access_via_npc,omitempty"`
+	DeployMode       string                     `json:"deploy_mode,omitempty"`
+	Modules          []string                   `json:"modules,omitempty"`
+	DeviceOrPoint    string                     `json:"device_or_point,omitempty"`
+	Problem          string                     `json:"problem,omitempty"`
+	Requirement      string                     `json:"requirement,omitempty"`
+	ExtraNotes       []string                   `json:"extra_notes,omitempty"`
+	LastCommands     []string                   `json:"last_commands,omitempty"`
+	RoundCount       int                        `json:"round_count"`
+	WorkspaceRelPath string                     `json:"workspace_rel_path"`
+	SessionLinks     []TicketSessionLink        `json:"session_links,omitempty"`
+	LastConfigSHA256 string                     `json:"last_config_sha256,omitempty"`
+	LastPromptSHA256 string                     `json:"last_prompt_sha256,omitempty"`
+	LastConfigRefs   *types.EffectiveConfigRefs `json:"last_config_refs,omitempty"`
+	UpdatedAt        string                     `json:"updated_at"`
 }
 
 // FSStore persists ticket interactions locally under <root>/<project>/<ticket_no>/.
@@ -129,6 +134,16 @@ func (s *FSStore) ResolveTicketDir(projectName, ticketNo string) (absDir, relPat
 
 // EnsureTicketDir creates <root>/<project>/<ticket>/{reports,audits} and writes project.json & incident.json.
 func (s *FSStore) EnsureTicketDir(ctx *OpsIncidentContext) (string, string, error) {
+	return s.EnsureTicketDirWithSnapshot(ctx, "", "", nil)
+}
+
+// EnsureTicketDirWithSnapshot creates/updates the ticket directory and optionally stamps
+// the turn's EffectiveConfigSnapshot hashes & refs onto incident.json.
+func (s *FSStore) EnsureTicketDirWithSnapshot(
+	ctx *OpsIncidentContext,
+	configSHA256, promptSHA256 string,
+	configRefs *types.EffectiveConfigRefs,
+) (string, string, error) {
 	if ctx == nil {
 		return "", "", errors.New("nil incident context")
 	}
@@ -165,11 +180,28 @@ func (s *FSStore) EnsureTicketDir(ctx *OpsIncidentContext) (string, string, erro
 
 	incPath := filepath.Join(absDir, "incident.json")
 	var existingLinks []TicketSessionLink
+	var prevConfigSHA, prevPromptSHA string
+	var prevConfigRefs *types.EffectiveConfigRefs
 	if raw, err := os.ReadFile(incPath); err == nil {
 		var prev IncidentFileSnapshot
 		if json.Unmarshal(raw, &prev) == nil {
 			existingLinks = prev.SessionLinks
+			prevConfigSHA = prev.LastConfigSHA256
+			prevPromptSHA = prev.LastPromptSHA256
+			prevConfigRefs = prev.LastConfigRefs
 		}
+	}
+	effectiveConfigSHA := strings.TrimSpace(configSHA256)
+	if effectiveConfigSHA == "" {
+		effectiveConfigSHA = prevConfigSHA
+	}
+	effectivePromptSHA := strings.TrimSpace(promptSHA256)
+	if effectivePromptSHA == "" {
+		effectivePromptSHA = prevPromptSHA
+	}
+	effectiveRefs := configRefs
+	if effectiveRefs == nil {
+		effectiveRefs = prevConfigRefs
 	}
 
 	snap := IncidentFileSnapshot{
@@ -191,6 +223,9 @@ func (s *FSStore) EnsureTicketDir(ctx *OpsIncidentContext) (string, string, erro
 		RoundCount:       ctx.RoundCount,
 		WorkspaceRelPath: relPath,
 		SessionLinks:     existingLinks,
+		LastConfigSHA256: effectiveConfigSHA,
+		LastPromptSHA256: effectivePromptSHA,
+		LastConfigRefs:   effectiveRefs,
 		UpdatedAt:        now,
 	}
 	if err := writeJSONAtomic(incPath, snap); err != nil {

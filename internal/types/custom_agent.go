@@ -73,6 +73,11 @@ const (
 	AgentModeQuickAnswer = "quick-answer"
 	// AgentModeSmartReasoning is the ReAct mode for multi-step reasoning
 	AgentModeSmartReasoning = "smart-reasoning"
+
+	// BoundaryStrategy values control how strictly retrieval/QA handles missing evidence.
+	BoundaryStrategyStrictRefuse = "strict_refuse"
+	BoundaryStrategyHelpfulClues = "helpful_clues"
+	BoundaryStrategyOpenFallback = "open_fallback"
 )
 
 // AgentType constants for Smart-Reasoning agent presets.
@@ -180,6 +185,21 @@ type CustomAgentConfig struct {
 	// ===== Basic Settings =====
 	// Agent mode: "quick-answer" for RAG mode, "smart-reasoning" for ReAct agent mode
 	AgentMode string `yaml:"agent_mode" json:"agent_mode" extensions:"x-agent"`
+	// ModelProfileID optionally references a versioned ModelProfile (L2-A, Phase 3 Dual-Read).
+	// When empty, inline model fields below are used as before.
+	ModelProfileID string `yaml:"model_profile_id,omitempty" json:"model_profile_id,omitempty"`
+	// RetrievalProfileID optionally references a versioned RetrievalProfile (L2-B, Phase 3 Dual-Read).
+	// When empty, inline retrieval fields below are used as before.
+	RetrievalProfileID string `yaml:"retrieval_profile_id,omitempty" json:"retrieval_profile_id,omitempty"`
+	// CapabilityPackIDs references reusable L2-C CapabilityPacks (e.g. "ops-readonly-ssh",
+	// "kb-conflict-feedback", "data-analysis").
+	CapabilityPackIDs []string `yaml:"capability_pack_ids,omitempty" json:"capability_pack_ids,omitempty"`
+	// ModelOverride holds pointer-typed per-agent overrides applied on top of ModelProfileID (§3.1).
+	ModelOverride *ModelOverride `yaml:"model_override,omitempty" json:"model_override,omitempty"`
+	// RetrievalOverride holds pointer-typed per-agent overrides applied on top of RetrievalProfileID (§3.1).
+	RetrievalOverride *RetrievalOverride `yaml:"retrieval_override,omitempty" json:"retrieval_override,omitempty"`
+	// ContextGateOverride optionally overrides the ContextGateSpec declared by bound CapabilityPacks.
+	ContextGateOverride *ContextGateSpec `yaml:"context_gate_override,omitempty" json:"context_gate_override,omitempty"`
 	// OpsMode enables WeCom ops-inspection workflow gating for this agent:
 	// "" (disabled), "qa_only", "remote_debug", or "custom".
 	OpsMode string `yaml:"ops_mode,omitempty" json:"ops_mode,omitempty" extensions:"x-agent"`
@@ -366,6 +386,13 @@ type CustomAgentConfig struct {
 	RerankTopK int `yaml:"rerank_top_k" json:"rerank_top_k"`
 	// Rerank threshold
 	RerankThreshold float64 `yaml:"rerank_threshold" json:"rerank_threshold"`
+	// AllowSearchWithoutRerank lets this agent search knowledge bases even when no
+	// rerank model is configured (falling back to workspace rerank model if present,
+	// or raw retrieval order). Replaces the former ops-mode-only special case.
+	AllowSearchWithoutRerank bool `yaml:"allow_search_without_rerank,omitempty" json:"allow_search_without_rerank,omitempty"`
+	// BoundaryStrategy controls strictness when KB evidence is partial or missing:
+	// "strict_refuse" | "helpful_clues" | "open_fallback". Empty preserves legacy defaults.
+	BoundaryStrategy string `yaml:"boundary_strategy,omitempty" json:"boundary_strategy,omitempty"`
 
 	// ===== Advanced Settings (mainly for normal mode) =====
 	// Whether to enable query expansion
@@ -704,18 +731,58 @@ func (a *CustomAgent) EnsureDefaults() {
 	}
 }
 
-// IsAgentMode returns true if this agent uses ReAct agent mode
+// IsAgentMode returns true if this agent uses ReAct agent mode.
+// AgentMode is the single source of truth for execution engine selection.
 func (a *CustomAgent) IsAgentMode() bool {
-	if a.Config.AgentMode == AgentModeSmartReasoning || a.Config.OpsMode == "remote_debug" {
-		return true
+	if a == nil {
+		return false
 	}
-	if p := a.Config.OpsPolicy; p != nil {
-		if (p.EnableReadonlySSH != nil && *p.EnableReadonlySSH) ||
-			(p.EnableKBConflictReport != nil && *p.EnableKBConflictReport) {
-			return true
+	return a.Config.AgentMode == AgentModeSmartReasoning
+}
+
+// ValidateBoundaryStrategy checks that BoundaryStrategy is empty or one of the supported values.
+func (c *CustomAgentConfig) ValidateBoundaryStrategy() error {
+	if c == nil {
+		return nil
+	}
+	switch strings.TrimSpace(c.BoundaryStrategy) {
+	case "", BoundaryStrategyStrictRefuse, BoundaryStrategyHelpfulClues, BoundaryStrategyOpenFallback:
+		return nil
+	default:
+		return fmt.Errorf("invalid boundary_strategy %q: must be one of strict_refuse, helpful_clues, open_fallback", c.BoundaryStrategy)
+	}
+}
+
+// EffectiveAllowSearchWithoutRerank resolves whether this agent may search KBs without a
+// configured rerank model, combining the generic field with legacy ops-mode compatibility.
+func (c *CustomAgentConfig) EffectiveAllowSearchWithoutRerank(opsEnabled bool) bool {
+	if c == nil {
+		return opsEnabled
+	}
+	return c.AllowSearchWithoutRerank || opsEnabled
+}
+
+// EffectiveBoundaryStrategy resolves the active boundary strategy, honoring explicit
+// BoundaryStrategy first, then legacy ops RelaxQAGuard (mapped to helpful_clues),
+// then KnowledgeOnly (strict_refuse).
+func (c *CustomAgentConfig) EffectiveBoundaryStrategy(opsRelaxQAGuard bool) string {
+	if c == nil {
+		if opsRelaxQAGuard {
+			return BoundaryStrategyHelpfulClues
 		}
+		return ""
 	}
-	return false
+	switch strings.TrimSpace(c.BoundaryStrategy) {
+	case BoundaryStrategyStrictRefuse, BoundaryStrategyHelpfulClues, BoundaryStrategyOpenFallback:
+		return strings.TrimSpace(c.BoundaryStrategy)
+	}
+	if opsRelaxQAGuard {
+		return BoundaryStrategyHelpfulClues
+	}
+	if c.KnowledgeOnly {
+		return BoundaryStrategyStrictRefuse
+	}
+	return ""
 }
 
 // SuggestedQuestion 推荐问题

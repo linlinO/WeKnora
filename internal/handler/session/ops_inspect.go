@@ -34,8 +34,8 @@ func (h *Handler) attachOpsWorkspaceTurn(ctx context.Context, reqCtx *qaRequestC
 		return ctx
 	}
 	kbID := ""
-	if len(reqCtx.knowledgeBaseIDs) > 0 {
-		kbID = reqCtx.knowledgeBaseIDs[0]
+	if reqCtx.customAgent != nil {
+		kbID, _ = opsinspect.SingleConflictTargetKBID(reqCtx.customAgent.Config)
 	}
 	var historyMessages []string
 	if h.messageService != nil && reqCtx.session.ID != "" {

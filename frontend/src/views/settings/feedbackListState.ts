@@ -13,7 +13,8 @@ export function feedbackListState(query: Record<string, unknown>) {
   return {
     status: feedbackStatuses.some(s => s.value === text('status')) ? text('status') : 'pending',
     rating: ['useful', 'not_useful'].includes(text('rating')) ? text('rating') : 'all',
-    source: ['web', 'wecom'].includes(text('source')) ? text('source') : '',
+    source: ['web', 'wecom', 'ops_conflict', 'admin_review'].includes(text('source')) ? text('source') : '',
+    verdict: ['accurate', 'inaccurate', 'pending'].includes(text('verdict')) ? text('verdict') : '',
     reporter: text('reporter'), keyword: text('keyword'), start: date('start'), end: date('end'),
     page: Math.min(100000, Math.max(1, Math.trunc(Number(query.page)) || 1)),
     pageSize: [20, 50, 100].includes(Number(query.pageSize)) ? Number(query.pageSize) : 20,

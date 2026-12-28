@@ -288,6 +288,13 @@ func (h *KnowledgeEvolutionHandler) Publish(c *gin.Context) {
 	if !h.editableProposal(c, proposal) {
 		return
 	}
+	var linkedFeedback types.AnswerFeedback
+	if err := h.db.WithContext(ctx).Where("tenant_id = ? AND id = ?", caller.TenantID, proposal.FeedbackID).First(&linkedFeedback).Error; err == nil {
+		if linkedFeedback.Source == types.AnswerFeedbackSourceOpsConflict && strings.TrimSpace(linkedFeedback.ReviewVerdict) == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"message": "运维排查冲突反馈在发布修订前必须先判定上报是否准确"})
+			return
+		}
+	}
 	answer := strings.TrimSpace(req.Answer)
 	if answer == "" {
 		answer = strings.TrimSpace(proposal.CandidateAnswer)

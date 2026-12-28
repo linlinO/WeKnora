@@ -79,6 +79,65 @@
             </div>
           </div>
 
+          <!-- 执行权限档位（基础设置同步可见/可调，与 MCP 页签双向同步） -->
+          <div v-if="!isBuiltinAgent" class="setting-row">
+            <div class="setting-info">
+              <label>{{ $t('agentEditor.mcp.accessLevel') }}</label>
+              <p class="desc">{{ $t('agentEditor.mcp.accessLevelDesc') }}</p>
+            </div>
+            <div class="setting-control">
+              <t-select v-model="formData.config.access_level" style="width: 220px;">
+                <t-option v-for="level in ASSISTANT_ACCESS_LEVELS" :key="level" :value="level"
+                  :label="$t(`assistant.access.levels.${level}.label`)" />
+              </t-select>
+            </div>
+          </div>
+
+          <!-- 可复用能力包（Phase 3：由后端 GET /api/v1/capability-packs 元数据动态渲染） -->
+          <div v-if="!isBuiltinAgent && capabilityPacks.length > 0" class="setting-row setting-row-vertical">
+            <div class="setting-info">
+              <label>能力包（CapabilityPack）</label>
+              <p class="desc">按能力包声明式挂载工具组与前置上下文门禁，无需硬编码预设。勾选需智能推理的能力包将要求使用「智能推理」执行引擎。</p>
+            </div>
+            <div class="setting-control setting-control-full">
+              <div class="capability-pack-grid">
+                <div
+                  v-for="pack in capabilityPacks"
+                  :key="pack.id"
+                  class="capability-pack-card"
+                  :class="{ 'is-selected': isCapabilityPackSelected(pack.id) }"
+                  @click="toggleCapabilityPack(pack)"
+                >
+                  <div class="capability-pack-card__head">
+                    <t-checkbox
+                      :checked="isCapabilityPackSelected(pack.id)"
+                      @click.stop
+                      @change="(checked: boolean) => setCapabilityPackSelected(pack, checked)"
+                    >
+                      <span class="capability-pack-card__name">{{ pack.name }}</span>
+                    </t-checkbox>
+                    <code class="capability-pack-card__id">{{ pack.id }}</code>
+                  </div>
+                  <p v-if="pack.description" class="capability-pack-card__desc">{{ pack.description }}</p>
+                  <div class="capability-pack-card__meta">
+                    <t-tag v-for="tool in pack.tools" :key="tool" size="small" variant="light" theme="default">
+                      {{ tool }}
+                    </t-tag>
+                    <t-tag v-if="pack.forces_react" size="small" variant="light" theme="primary">
+                      需智能推理 (ReAct)
+                    </t-tag>
+                    <t-tag v-if="pack.context_gate" size="small" variant="light" theme="warning">
+                      门禁: {{ (pack.context_gate.required_slots || []).join(' / ') || pack.context_gate.extractor_id }}
+                    </t-tag>
+                    <t-tag v-if="pack.requires_single_kb" size="small" variant="light" theme="danger">
+                      限单知识库
+                    </t-tag>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- 机器人角色与约束策略（知识库问答与 NPC 远程调试独立配置） -->
           <div v-if="!isBuiltinAgent" class="setting-row">
             <div class="setting-info">
@@ -136,6 +195,7 @@
             <!-- 1. 入口与问答基础约束（两类机器人均可按需勾选） -->
             <div class="ops-policy-section">
               <div class="ops-policy-section__title">1. 入口与问答基础约束</div>
+              <p class="desc" style="margin: 0 0 8px;">提示：渠道交互规则（群共享会话、私聊拦截、文件自动入库、禁用斜杠命令）已收口至「IM 渠道设置」中单独配置，修改智能体预设不再联动改写渠道设置。</p>
               <div class="ops-policy-grid">
                 <t-checkbox :checked="!!activeOpsPolicy.block_im_dm"
                   @change="(v: boolean) => setOpsPolicyField('block_im_dm', v)">
@@ -758,7 +818,128 @@
         </div>
 
         <div class="settings-group">
-          <!-- 模型选择 -->
+          <!-- 模型配置集（ModelProfile，Phase 3 Dual-Read） -->
+          <div v-if="!isBuiltinAgent" class="profile-bind-card">
+            <div class="setting-row profile-bind-card__row">
+              <div class="setting-info">
+                <label>
+                  模型配置集（ModelProfile）
+                  <t-tag v-if="selectedModelProfile" size="small" theme="primary" variant="light" style="margin-left: 6px;">
+                    @v{{ selectedModelProfile.current_revision }}
+                  </t-tag>
+                </label>
+                <p class="desc">绑定公共版本化模型配置集后，跨智能体可统一切换模型与推理参数；不选择则沿用下方内联字段（100% 兼容历史配置）。</p>
+              </div>
+              <div class="setting-control profile-bind-card__control">
+                <t-select
+                  v-model="formData.config.model_profile_id"
+                  clearable
+                  placeholder="不使用（沿用内联字段）"
+                  style="width: 240px;"
+                >
+                  <t-option value="" label="不使用（沿用内联字段）" />
+                  <t-option
+                    v-for="mp in modelProfiles"
+                    :key="mp.id"
+                    :value="mp.id"
+                    :label="`${mp.name} (@v${mp.current_revision})`"
+                  />
+                </t-select>
+                <t-button size="small" variant="outline" @click="openProfileManager('model')">
+                  管理 / 新建
+                </t-button>
+              </div>
+            </div>
+
+            <div v-if="selectedModelProfile" class="profile-bind-card__summary">
+              <div class="profile-bind-card__pills">
+                <span>主模型：<strong>{{ modelNameById(selectedModelProfile.current?.primary_model_id) }}</strong></span>
+                <span>温度：<strong>{{ selectedModelProfile.current?.temperature ?? 0.7 }}</strong></span>
+                <span>思考强度：<strong>{{ selectedModelProfile.current?.reasoning_effort || 'off' }}</strong></span>
+                <span v-if="selectedModelProfile.current?.llm_call_timeout_sec">超时：<strong>{{ selectedModelProfile.current.llm_call_timeout_sec }}s</strong></span>
+              </div>
+              <t-button size="small" variant="text" theme="primary" @click="showModelOverridePanel = !showModelOverridePanel">
+                {{ showModelOverridePanel ? '收起实例级微调覆盖 ▲' : '展开实例级微调覆盖（Override） ▼' }}
+              </t-button>
+            </div>
+
+            <div v-if="selectedModelProfile && showModelOverridePanel" class="profile-override-panel">
+              <div class="profile-override-panel__tip">
+                以下仅对设置了值的字段生效（显式覆盖配置集，支持 0 / off 等零值）；留空表示继承配置集 <code>@v{{ selectedModelProfile.current_revision }}</code>。
+              </div>
+              <div class="profile-override-panel__grid">
+                <div class="profile-override-field">
+                  <label>覆盖主对话模型</label>
+                  <t-select
+                    :value="formData.config.model_override?.primary_model_id ?? ''"
+                    clearable
+                    placeholder="继承配置集"
+                    @change="(v: any) => setModelOverrideField('primary_model_id', v ? String(v) : undefined)"
+                  >
+                    <t-option v-for="m in chatModelOptions" :key="m.id" :value="m.id" :label="m.name" />
+                  </t-select>
+                </div>
+                <div class="profile-override-field">
+                  <label>覆盖温度 (0 ~ 1)</label>
+                  <div class="profile-override-field__inline">
+                    <t-input-number
+                      :value="formData.config.model_override?.temperature"
+                      :min="0"
+                      :max="1"
+                      :step="0.1"
+                      theme="normal"
+                      placeholder="继承配置集"
+                      @change="(v: any) => setModelOverrideField('temperature', v === '' || v == null ? undefined : Number(v))"
+                    />
+                    <t-button
+                      v-if="formData.config.model_override?.temperature !== undefined"
+                      size="small"
+                      variant="text"
+                      @click="setModelOverrideField('temperature', undefined)"
+                    >重置</t-button>
+                  </div>
+                </div>
+                <div class="profile-override-field">
+                  <label>覆盖思考强度</label>
+                  <t-select
+                    :value="formData.config.model_override?.reasoning_effort ?? ''"
+                    clearable
+                    placeholder="继承配置集"
+                    @change="(v: any) => setModelOverrideField('reasoning_effort', v ? String(v) : undefined)"
+                  >
+                    <t-option value="off" label="off（关闭）" />
+                    <t-option value="auto" label="auto（自动）" />
+                    <t-option value="low" label="low（低）" />
+                    <t-option value="medium" label="medium（中）" />
+                    <t-option value="high" label="high（高）" />
+                  </t-select>
+                </div>
+                <div class="profile-override-field">
+                  <label>覆盖调用超时（秒）</label>
+                  <div class="profile-override-field__inline">
+                    <t-input-number
+                      :value="formData.config.model_override?.llm_call_timeout_sec"
+                      :min="0"
+                      :max="3600"
+                      :step="10"
+                      theme="normal"
+                      placeholder="继承配置集"
+                      @change="(v: any) => setModelOverrideField('llm_call_timeout_sec', v === '' || v == null ? undefined : Number(v))"
+                    />
+                    <t-button
+                      v-if="formData.config.model_override?.llm_call_timeout_sec !== undefined"
+                      size="small"
+                      variant="text"
+                      @click="setModelOverrideField('llm_call_timeout_sec', undefined)"
+                    >重置</t-button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 模型选择（未绑定 ModelProfile 时作为主配置展示；绑定时已由配置集承接） -->
+          <template v-if="!formData.config.model_profile_id">
           <div
             class="setting-row"
             data-guide="agent-create-model"
@@ -850,6 +1031,115 @@
               <t-switch v-model="formData.config.citation_enabled" />
             </div>
           </div>
+          </template>
+
+          <!-- 检索配置集（RetrievalProfile，Phase 3 Dual-Read） -->
+          <div v-if="!isBuiltinAgent && hasKnowledgeBase" class="profile-bind-card">
+            <div class="setting-row profile-bind-card__row">
+              <div class="setting-info">
+                <label>
+                  检索配置集（RetrievalProfile）
+                  <t-tag v-if="selectedRetrievalProfile" size="small" theme="primary" variant="light" style="margin-left: 6px;">
+                    @v{{ selectedRetrievalProfile.current_revision }}
+                  </t-tag>
+                </label>
+                <p class="desc">绑定版本化检索策略（检索形态 / ReRank / TopK / 边界策略），与具体知识库范围正交解耦；不选择则沿用下方内联设置。</p>
+              </div>
+              <div class="setting-control profile-bind-card__control">
+                <t-select
+                  v-model="formData.config.retrieval_profile_id"
+                  clearable
+                  placeholder="不使用（沿用内联字段）"
+                  style="width: 240px;"
+                >
+                  <t-option value="" label="不使用（沿用内联字段）" />
+                  <t-option
+                    v-for="rp in retrievalProfiles"
+                    :key="rp.id"
+                    :value="rp.id"
+                    :label="`${rp.name} (@v${rp.current_revision})`"
+                  />
+                </t-select>
+                <t-button size="small" variant="outline" @click="openProfileManager('retrieval')">
+                  管理 / 新建
+                </t-button>
+              </div>
+            </div>
+
+            <div v-if="selectedRetrievalProfile" class="profile-bind-card__summary">
+              <div class="profile-bind-card__pills">
+                <span>形态：<strong>{{ selectedRetrievalProfile.current?.strategy || 'chunk_rag' }}</strong></span>
+                <span>ReRank：<strong>{{ modelNameById(selectedRetrievalProfile.current?.rerank_model_id) }}</strong></span>
+                <span>TopK：<strong>{{ selectedRetrievalProfile.current?.embedding_top_k ?? 10 }}</strong></span>
+                <span>边界策略：<strong>{{ selectedRetrievalProfile.current?.boundary_strategy || '默认' }}</strong></span>
+                <span>无 ReRank 降级：<strong>{{ selectedRetrievalProfile.current?.allow_search_without_rerank ? '开启' : '关闭' }}</strong></span>
+              </div>
+              <t-button size="small" variant="text" theme="primary" @click="showRetrievalOverridePanel = !showRetrievalOverridePanel">
+                {{ showRetrievalOverridePanel ? '收起检索微调覆盖 ▲' : '展开检索微调覆盖（Override） ▼' }}
+              </t-button>
+            </div>
+
+            <div v-if="selectedRetrievalProfile && showRetrievalOverridePanel" class="profile-override-panel">
+              <div class="profile-override-panel__tip">
+                仅显式设置的字段会覆盖检索配置集 <code>@v{{ selectedRetrievalProfile.current_revision }}</code>（支持显式覆盖为 <code>false</code> / <code>0</code>）。
+              </div>
+              <div class="profile-override-panel__grid">
+                <div class="profile-override-field">
+                  <label>覆盖检索边界策略</label>
+                  <t-select
+                    :value="formData.config.retrieval_override?.boundary_strategy ?? '__inherit__'"
+                    @change="(v: any) => setRetrievalOverrideField('boundary_strategy', v === '__inherit__' ? undefined : (String(v) as '' | 'strict_refuse' | 'helpful_clues' | 'open_fallback'))"
+                  >
+                    <t-option value="__inherit__" label="继承配置集" />
+                    <t-option value="strict_refuse" label="strict_refuse（严格拒答）" />
+                    <t-option value="helpful_clues" label="helpful_clues（给出线索）" />
+                    <t-option value="open_fallback" label="open_fallback（开放兜底）" />
+                  </t-select>
+                </div>
+                <div class="profile-override-field">
+                  <label>覆盖 Embedding TopK</label>
+                  <div class="profile-override-field__inline">
+                    <t-input-number
+                      :value="formData.config.retrieval_override?.embedding_top_k"
+                      :min="1"
+                      :max="50"
+                      theme="normal"
+                      placeholder="继承配置集"
+                      @change="(v: any) => setRetrievalOverrideField('embedding_top_k', v === '' || v == null ? undefined : Number(v))"
+                    />
+                    <t-button
+                      v-if="formData.config.retrieval_override?.embedding_top_k !== undefined"
+                      size="small"
+                      variant="text"
+                      @click="setRetrievalOverrideField('embedding_top_k', undefined)"
+                    >重置</t-button>
+                  </div>
+                </div>
+                <div class="profile-override-field">
+                  <label>覆盖无 Rerank 允许检索</label>
+                  <t-select
+                    :value="formData.config.retrieval_override?.allow_search_without_rerank === undefined ? '__inherit__' : String(formData.config.retrieval_override.allow_search_without_rerank)"
+                    @change="(v: any) => setRetrievalOverrideField('allow_search_without_rerank', v === '__inherit__' ? undefined : v === 'true')"
+                  >
+                    <t-option value="__inherit__" label="继承配置集" />
+                    <t-option value="true" label="强制开启 (true)" />
+                    <t-option value="false" label="强制关闭 (false)" />
+                  </t-select>
+                </div>
+                <div class="profile-override-field">
+                  <label>覆盖 FAQ 优先开关</label>
+                  <t-select
+                    :value="formData.config.retrieval_override?.faq_priority_enabled === undefined ? '__inherit__' : String(formData.config.retrieval_override.faq_priority_enabled)"
+                    @change="(v: any) => setRetrievalOverrideField('faq_priority_enabled', v === '__inherit__' ? undefined : v === 'true')"
+                  >
+                    <t-option value="__inherit__" label="继承配置集" />
+                    <t-option value="true" label="强制开启 (true)" />
+                    <t-option value="false" label="强制关闭 (false)" />
+                  </t-select>
+                </div>
+              </div>
+            </div>
+          </div>
 
           <!-- ReRank 模型（启用知识库或 search_knowledge 工具时显示） -->
           <div
@@ -878,6 +1168,33 @@
                 @update:selected-model-id="(val: string) => formData.config.rerank_model_id = val"
                 @add-model="handleAddModel('rerank')"
                 :placeholder="$t('agent.editor.rerankModelPlaceholder')" />
+            </div>
+          </div>
+
+          <!-- 无 Rerank 模型时允许直接检索（通用能力，所有智能体均可配置） -->
+          <div v-if="hasKnowledgeBase" class="setting-row">
+            <div class="setting-info">
+              <label>无 Rerank 模型时允许检索</label>
+              <p class="desc">开启后，即使未绑定 ReRank 模型也可按向量/关键词原始得分直接检索知识库（优先复用空间默认 ReRank 模型，无则降级检索）。</p>
+            </div>
+            <div class="setting-control">
+              <t-switch v-model="formData.config.allow_search_without_rerank" size="small" />
+            </div>
+          </div>
+
+          <!-- 问答边界策略（通用能力，所有启用知识库的智能体均可配置） -->
+          <div v-if="hasKnowledgeBase" class="setting-row">
+            <div class="setting-info">
+              <label>知识库问答边界策略</label>
+              <p class="desc">控制知识库证据不足时的回答尺度：默认跟随旧行为；「严格拒答」仅凭本轮检索原文回答；「给出线索」放宽机械拒答；「开放兜底」允许模型结合通用知识补充。</p>
+            </div>
+            <div class="setting-control">
+              <t-radio-group v-model="formData.config.boundary_strategy" size="small">
+                <t-radio-button value="">默认</t-radio-button>
+                <t-radio-button value="strict_refuse">严格拒答</t-radio-button>
+                <t-radio-button value="helpful_clues">给出线索</t-radio-button>
+                <t-radio-button value="open_fallback">开放兜底</t-radio-button>
+              </t-radio-group>
             </div>
           </div>
 
@@ -1895,6 +2212,40 @@
         </div>
 
         <div class="settings-group">
+          <!-- 检索配置集绑定提示（与「模型配置」中的 RetrievalProfile 双向同步） -->
+          <div v-if="!isBuiltinAgent" class="profile-bind-card">
+            <div class="setting-row profile-bind-card__row">
+              <div class="setting-info">
+                <label>
+                  检索配置集（RetrievalProfile）
+                  <t-tag v-if="selectedRetrievalProfile" size="small" theme="primary" variant="light" style="margin-left: 6px;">
+                    @v{{ selectedRetrievalProfile.current_revision }}
+                  </t-tag>
+                </label>
+                <p class="desc">选择版本化检索配置集后，下方内联检索参数将由配置集统一接管（可在「模型配置」中展开指针微调覆盖）。</p>
+              </div>
+              <div class="setting-control profile-bind-card__control">
+                <t-select
+                  v-model="formData.config.retrieval_profile_id"
+                  clearable
+                  placeholder="不使用（沿用内联字段）"
+                  style="width: 240px;"
+                >
+                  <t-option value="" label="不使用（沿用内联字段）" />
+                  <t-option
+                    v-for="rp in retrievalProfiles"
+                    :key="rp.id"
+                    :value="rp.id"
+                    :label="`${rp.name} (@v${rp.current_revision})`"
+                  />
+                </t-select>
+                <t-button size="small" variant="outline" @click="openProfileManager('retrieval')">
+                  管理 / 新建
+                </t-button>
+              </div>
+            </div>
+          </div>
+
           <!-- 查询扩展（仅普通模式） -->
           <div v-if="!isAgentMode" class="setting-row">
             <div class="setting-info">
@@ -2072,6 +2423,17 @@
   </SettingDrawer>
 
   <AgentCreateContextualGuide :when="visible && editorMode === 'create'" :is-agent-mode="isAgentMode" />
+
+  <AgentProfileManagerModal
+    v-model:visible="showProfileManager"
+    :initial-tab="profileManagerTab"
+    :model-profiles="modelProfiles"
+    :retrieval-profiles="retrievalProfiles"
+    :all-models="allModels"
+    @updated="loadAgentProfilesAndPacks"
+    @select-model-profile="(id: string) => { formData.config.model_profile_id = id }"
+    @select-retrieval-profile="(id: string) => { formData.config.retrieval_profile_id = id }"
+  />
 </template>
 
 <script setup lang="ts">
@@ -2107,6 +2469,18 @@ import {
   type OpsPolicy,
 } from '@/api/agent';
 import { getOpsPromptTemplates, type OpsPromptTemplatesPayload } from '@/api/ops-inspect';
+import {
+  listCapabilityPacks,
+  listModelProfiles,
+  listRetrievalProfiles,
+  type CapabilityPack,
+  type ContextGateSpec,
+  type ModelOverride,
+  type ModelProfileDetail,
+  type RetrievalOverride,
+  type RetrievalProfileDetail,
+} from '@/api/agent-profile';
+import AgentProfileManagerModal from './AgentProfileManagerModal.vue';
 import { type ModelConfig } from '@/api/model';
 import { type AgentNotReadyReasonKey, agentRequiresRerankModel } from '@/utils/agent-readiness';
 import { normalizeLegacyToolNames } from '@/utils/legacy-tool-names';
@@ -3112,6 +3486,12 @@ const defaultFormData = {
   config: {
     // 基础设置
     agent_mode: 'smart-reasoning' as 'quick-answer' | 'smart-reasoning',
+    model_profile_id: '' as string,
+    retrieval_profile_id: '' as string,
+    capability_pack_ids: [] as string[],
+    model_override: undefined as ModelOverride | undefined,
+    retrieval_override: undefined as RetrievalOverride | undefined,
+    context_gate_override: undefined as ContextGateSpec | undefined,
     ops_mode: '' as '' | 'qa_only' | 'remote_debug' | 'custom',
     ops_policy: undefined as OpsPolicy | undefined,
     system_prompt: '',
@@ -3119,6 +3499,8 @@ const defaultFormData = {
     // 模型设置
     model_id: '',
     rerank_model_id: '',
+    allow_search_without_rerank: false,
+    boundary_strategy: '' as '' | 'strict_refuse' | 'helpful_clues' | 'open_fallback',
     temperature: 0.7,
     max_completion_tokens: 0,
     thinking: false, // 默认禁用思考模式
@@ -3283,65 +3665,134 @@ const opsPromptTemplates = ref<OpsPromptTemplatesPayload | null>(null);
 const loadingOpsTemplates = ref(false);
 const showOpsCustomMessages = ref(false);
 
+// Phase 3: versioned ModelProfile / RetrievalProfile & dynamic CapabilityPacks
+const modelProfiles = ref<ModelProfileDetail[]>([]);
+const retrievalProfiles = ref<RetrievalProfileDetail[]>([]);
+const capabilityPacks = ref<CapabilityPack[]>([]);
+const showProfileManager = ref(false);
+const profileManagerTab = ref<'model' | 'retrieval'>('model');
+const showModelOverridePanel = ref(false);
+const showRetrievalOverridePanel = ref(false);
+
+const openProfileManager = (tab: 'model' | 'retrieval') => {
+  profileManagerTab.value = tab;
+  showProfileManager.value = true;
+};
+
+const loadAgentProfilesAndPacks = async () => {
+  try {
+    const [mpRes, rpRes, packRes] = await Promise.allSettled([
+      listModelProfiles(),
+      listRetrievalProfiles(),
+      listCapabilityPacks(),
+    ]);
+    if (mpRes.status === 'fulfilled' && Array.isArray((mpRes.value as any)?.data)) {
+      modelProfiles.value = (mpRes.value as any).data as ModelProfileDetail[];
+    }
+    if (rpRes.status === 'fulfilled' && Array.isArray((rpRes.value as any)?.data)) {
+      retrievalProfiles.value = (rpRes.value as any).data as RetrievalProfileDetail[];
+    }
+    if (packRes.status === 'fulfilled' && Array.isArray((packRes.value as any)?.data)) {
+      capabilityPacks.value = (packRes.value as any).data as CapabilityPack[];
+    }
+  } catch (err) {
+    console.warn('[AgentPlatform] Failed to load profiles/packs:', err);
+  }
+};
+
+const selectedModelProfile = computed<ModelProfileDetail | null>(() => {
+  const id = formData.value.config.model_profile_id;
+  if (!id) return null;
+  return modelProfiles.value.find((p) => p.id === id) || null;
+});
+
+const selectedRetrievalProfile = computed<RetrievalProfileDetail | null>(() => {
+  const id = formData.value.config.retrieval_profile_id;
+  if (!id) return null;
+  return retrievalProfiles.value.find((p) => p.id === id) || null;
+});
+
+const chatModelOptions = computed(() =>
+  (allModels.value || []).filter((m) => m.type === 'KnowledgeQA'),
+);
+
+const modelNameById = (id?: string) => {
+  if (!id) return '未设置';
+  const found = (allModels.value || []).find((m) => m.id === id);
+  return found ? found.name : id;
+};
+
+const isCapabilityPackSelected = (packId: string) =>
+  Array.isArray(formData.value.config.capability_pack_ids) &&
+  formData.value.config.capability_pack_ids.includes(packId);
+
+const setCapabilityPackSelected = (pack: CapabilityPack, checked: boolean) => {
+  const current = Array.isArray(formData.value.config.capability_pack_ids)
+    ? [...formData.value.config.capability_pack_ids]
+    : [];
+  const next = checked
+    ? Array.from(new Set([...current, pack.id]))
+    : current.filter((id) => id !== pack.id);
+  formData.value.config.capability_pack_ids = next;
+  if (checked && pack.forces_react && formData.value.config.agent_mode !== 'smart-reasoning') {
+    formData.value.config.agent_mode = 'smart-reasoning';
+    MessagePlugin.info(`能力包「${pack.name}」需要智能推理引擎，已自动切换为智能推理模式`);
+  }
+};
+
+const toggleCapabilityPack = (pack: CapabilityPack) => {
+  setCapabilityPackSelected(pack, !isCapabilityPackSelected(pack.id));
+};
+
+const setModelOverrideField = <K extends keyof ModelOverride>(key: K, val: ModelOverride[K] | undefined) => {
+  const next: ModelOverride = { ...(formData.value.config.model_override || {}) };
+  if (val === undefined) {
+    delete next[key];
+  } else {
+    next[key] = val;
+  }
+  formData.value.config.model_override = Object.keys(next).length > 0 ? next : undefined;
+};
+
+const setRetrievalOverrideField = <K extends keyof RetrievalOverride>(key: K, val: RetrievalOverride[K] | undefined) => {
+  const next: RetrievalOverride = { ...(formData.value.config.retrieval_override || {}) };
+  if (val === undefined) {
+    delete next[key];
+  } else {
+    next[key] = val;
+  }
+  formData.value.config.retrieval_override = Object.keys(next).length > 0 ? next : undefined;
+};
+
 const opsImmutableRedlines = computed(() =>
   opsPromptTemplates.value?.immutable_redlines?.length
     ? opsPromptTemplates.value.immutable_redlines
     : DEFAULT_OPS_REDLINES,
 );
 
-const buildPresetOpsPolicy = (mode: 'qa_only' | 'remote_debug' | 'custom'): OpsPolicy => {
-  if (mode === 'remote_debug') {
+// Preset policies are sourced from backend GET /api/v1/ops-inspect/prompt-templates
+// (removes frontend hard-coded preset policy duplication).
+const resolvePresetOpsPolicy = (mode: 'qa_only' | 'remote_debug' | 'custom'): OpsPolicy => {
+  const fromBackend = opsPromptTemplates.value?.preset_policies?.[mode];
+  if (fromBackend) {
     return {
-      block_im_dm: true,
-      group_shared_session: true,
-      block_direct_kb_write: true,
-      require_ones_project: true,
-      require_ones_ticket: true,
-      require_npc_endpoint: true,
-      ticket_switch_mode: 'manual_reset',
-      persist_workspace: true,
-      enable_readonly_ssh: true,
-      enable_kb_conflict_report: true,
-      relax_qa_guard: false,
-      dm_blocked_message: '',
-      missing_context_hint: '',
-      ticket_switch_message: '',
+      block_im_dm: fromBackend.block_im_dm,
+      group_shared_session: fromBackend.group_shared_session,
+      block_direct_kb_write: fromBackend.block_direct_kb_write,
+      require_ones_project: fromBackend.require_ones_project,
+      require_ones_ticket: fromBackend.require_ones_ticket,
+      require_npc_endpoint: fromBackend.require_npc_endpoint,
+      ticket_switch_mode: fromBackend.ticket_switch_mode,
+      persist_workspace: fromBackend.persist_workspace,
+      enable_readonly_ssh: fromBackend.enable_readonly_ssh,
+      enable_kb_conflict_report: fromBackend.enable_kb_conflict_report,
+      relax_qa_guard: fromBackend.relax_qa_guard,
+      dm_blocked_message: fromBackend.dm_blocked_message || '',
+      missing_context_hint: fromBackend.missing_context_hint || '',
+      ticket_switch_message: fromBackend.ticket_switch_message || '',
     };
   }
-  if (mode === 'qa_only') {
-    return {
-      block_im_dm: false,
-      group_shared_session: true,
-      block_direct_kb_write: false,
-      require_ones_project: false,
-      require_ones_ticket: false,
-      require_npc_endpoint: false,
-      ticket_switch_mode: 'auto',
-      persist_workspace: false,
-      enable_readonly_ssh: false,
-      enable_kb_conflict_report: false,
-      relax_qa_guard: true,
-      dm_blocked_message: '',
-      missing_context_hint: '',
-      ticket_switch_message: '',
-    };
-  }
-  return {
-    block_im_dm: false,
-    group_shared_session: true,
-    block_direct_kb_write: false,
-    require_ones_project: false,
-    require_ones_ticket: false,
-    require_npc_endpoint: false,
-    ticket_switch_mode: 'auto',
-    persist_workspace: false,
-    enable_readonly_ssh: false,
-    enable_kb_conflict_report: false,
-    relax_qa_guard: false,
-    dm_blocked_message: '',
-    missing_context_hint: '',
-    ticket_switch_message: '',
-  };
+  return {};
 };
 
 const showRemoteOpsSections = computed(() => {
@@ -3414,7 +3865,7 @@ const effectiveOpsConstraintPills = computed(() => {
 const resetOpsPolicyToPreset = () => {
   const mode = opsMode.value;
   if (!mode) return;
-  formData.value.config.ops_policy = buildPresetOpsPolicy(mode);
+  formData.value.config.ops_policy = resolvePresetOpsPolicy(mode);
   MessagePlugin.success('已恢复当前模式的默认约束配置（记得点击保存生效）');
 };
 
@@ -3443,7 +3894,7 @@ const opsMode = computed({
       return;
     }
     const prev = formData.value.config.ops_policy || {};
-    const preset = buildPresetOpsPolicy(val);
+    const preset = resolvePresetOpsPolicy(val);
     formData.value.config.ops_policy = {
       ...preset,
       dm_blocked_message: prev.dm_blocked_message || '',
@@ -3461,7 +3912,7 @@ const activeOpsPolicy = computed<OpsPolicy>(() => {
   const mode = opsMode.value;
   if (!mode) return {};
   return {
-    ...buildPresetOpsPolicy(mode),
+    ...resolvePresetOpsPolicy(mode),
     ...(formData.value.config.ops_policy || {}),
   };
 });
@@ -4041,6 +4492,7 @@ const contextTemplatePlaceholder = computed(() => {
 });
 
 const needsRerankModel = computed(() => {
+  if (typeof formData !== 'undefined' && formData.value?.config?.allow_search_without_rerank) return false;
   if (isAgentMode.value) {
     return agentRequiresRerankModel({
       kb_selection_mode: kbSelectionMode.value,
@@ -4089,7 +4541,7 @@ watch(() => props.visible, async (val) => {
       if (agentData.config.ops_mode) {
         const mode = agentData.config.ops_mode as 'qa_only' | 'remote_debug' | 'custom';
         agentData.config.ops_policy = {
-          ...buildPresetOpsPolicy(mode),
+          ...resolvePresetOpsPolicy(mode),
           ...(agentData.config.ops_policy || {}),
         };
         showOpsCustomMessages.value = Boolean(
@@ -4102,6 +4554,21 @@ watch(() => props.visible, async (val) => {
         agentData.config.ops_policy = undefined;
         showOpsCustomMessages.value = false;
       }
+      if (!Array.isArray(agentData.config.capability_pack_ids)) {
+        agentData.config.capability_pack_ids = [];
+      }
+      if (!agentData.config.model_profile_id) {
+        agentData.config.model_profile_id = '';
+      }
+      if (!agentData.config.retrieval_profile_id) {
+        agentData.config.retrieval_profile_id = '';
+      }
+      showModelOverridePanel.value = Boolean(
+        agentData.config.model_override && Object.keys(agentData.config.model_override).length > 0,
+      );
+      showRetrievalOverridePanel.value = Boolean(
+        agentData.config.retrieval_override && Object.keys(agentData.config.retrieval_override).length > 0,
+      );
       if (agentData.config.thinking == null) {
         agentData.config.thinking = false;
       }
@@ -4635,6 +5102,7 @@ const loadDependencies = async () => {
       chatResources.ensureWebSearchProviders(),
       chatResources.ensureSandboxConfigs(),
       editorResources.prefetchAgentEditorDeps(),
+      loadAgentProfilesAndPacks(),
     ]);
 
     if (chatResources.allModels.length > 0) {
@@ -5548,9 +6016,22 @@ const handleSave = async () => {
     }
   }
 
-  if (!formData.value.config.model_id) {
+  if (!formData.value.config.model_id && !formData.value.config.model_profile_id) {
     MessagePlugin.error(t('agent.editor.modelRequired'));
     currentSection.value = 'model';
+    return;
+  }
+
+  // 校验能力包 ForcesReAct 约束
+  const boundPackIds = Array.isArray(formData.value.config.capability_pack_ids)
+    ? formData.value.config.capability_pack_ids
+    : [];
+  const violatingPack = capabilityPacks.value.find(
+    (p) => boundPackIds.includes(p.id) && p.forces_react && formData.value.config.agent_mode === 'quick-answer',
+  );
+  if (violatingPack) {
+    MessagePlugin.error(`能力包「${violatingPack.name}」要求使用「智能推理」执行引擎`);
+    currentSection.value = 'basic';
     return;
   }
 
@@ -5579,6 +6060,24 @@ const handleSave = async () => {
 
   if (!formData.value.config.ops_mode) {
     formData.value.config.ops_policy = undefined;
+  }
+  if (!formData.value.config.model_profile_id) {
+    formData.value.config.model_profile_id = '';
+    formData.value.config.model_override = undefined;
+  } else if (
+    formData.value.config.model_override &&
+    Object.keys(formData.value.config.model_override).length === 0
+  ) {
+    formData.value.config.model_override = undefined;
+  }
+  if (!formData.value.config.retrieval_profile_id) {
+    formData.value.config.retrieval_profile_id = '';
+    formData.value.config.retrieval_override = undefined;
+  } else if (
+    formData.value.config.retrieval_override &&
+    Object.keys(formData.value.config.retrieval_override).length === 0
+  ) {
+    formData.value.config.retrieval_override = undefined;
   }
 
   const payload = { ...formData.value, config: serializeAgentPrompts({ ...formData.value.config, allowed_tools: allowedToolsToSave() }, promptTemplates.value) };
@@ -7520,5 +8019,137 @@ const handleSave = async () => {
     font-size: 12px;
     color: var(--td-text-color-secondary);
   }
+}
+
+.capability-pack-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.capability-pack-card {
+  border: 1px solid var(--td-component-stroke);
+  border-radius: 8px;
+  padding: 10px 12px;
+  cursor: pointer;
+  background: var(--td-bg-color-container);
+  transition: border-color 0.15s, background-color 0.15s;
+
+  &:hover {
+    border-color: var(--td-brand-color-light-active);
+  }
+
+  &.is-selected {
+    border-color: var(--td-brand-color);
+    background: var(--td-brand-color-light);
+  }
+}
+
+.capability-pack-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.capability-pack-card__name {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.capability-pack-card__id {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--td-bg-color-component);
+  color: var(--td-text-color-secondary);
+}
+
+.capability-pack-card__desc {
+  margin: 6px 0 8px;
+  font-size: 12px;
+  color: var(--td-text-color-secondary);
+  line-height: 1.45;
+}
+
+.capability-pack-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.profile-bind-card {
+  border: 1px solid var(--td-component-stroke);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  background: var(--td-bg-color-secondarycontainer);
+}
+
+.profile-bind-card__row {
+  border-bottom: none !important;
+  padding: 0 !important;
+}
+
+.profile-bind-card__control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.profile-bind-card__summary {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--td-component-stroke);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.profile-bind-card__pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--td-text-color-secondary);
+}
+
+.profile-override-panel {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--td-bg-color-container);
+  border: 1px solid var(--td-component-stroke);
+}
+
+.profile-override-panel__tip {
+  font-size: 12px;
+  color: var(--td-text-color-secondary);
+  margin-bottom: 10px;
+}
+
+.profile-override-panel__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+}
+
+.profile-override-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+
+  label {
+    font-size: 12px;
+    color: var(--td-text-color-secondary);
+  }
+}
+
+.profile-override-field__inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 </style>

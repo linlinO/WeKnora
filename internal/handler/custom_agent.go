@@ -14,6 +14,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/im"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/models/api"
+	"github.com/Tencent/WeKnora/internal/opsinspect"
 	"github.com/Tencent/WeKnora/internal/sandbox"
 	"github.com/Tencent/WeKnora/internal/types"
 	"github.com/Tencent/WeKnora/internal/types/interfaces"
@@ -50,7 +51,17 @@ type CustomAgentHandler struct {
 	// asrModels validates an agent's speech-recognition selection. Optional in
 	// the same way as sandboxConfigs.
 	asrModels asrModelLookup
-	desktop   bool
+	// profileService optionally validates referenced ModelProfileID / RetrievalProfileID on save.
+	profileService interfaces.AgentProfileService
+	desktop        bool
+}
+
+// SetAgentProfileService injects the Phase 3 AgentProfileService for save-time profile validation.
+func (h *CustomAgentHandler) SetAgentProfileService(svc interfaces.AgentProfileService) {
+	if h == nil {
+		return
+	}
+	h.profileService = svc
 }
 
 // NewCustomAgentHandler creates a new custom agent handler instance
@@ -260,6 +271,10 @@ func (h *CustomAgentHandler) CreateAgent(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
+	if err := h.validateAgentProfiles(ctx, req.Config); err != nil {
+		_ = c.Error(err)
+		return
+	}
 	if err := normalizeAgentReasoningEffort(&req.Config); err != nil {
 		_ = c.Error(err)
 		return
@@ -287,6 +302,10 @@ func (h *CustomAgentHandler) CreateAgent(c *gin.Context) {
 	}
 	if err := agent.Config.QuestionSuggestions.Validate(); err != nil {
 		c.Error(errors.NewBadRequestError(err.Error()))
+		return
+	}
+	if err := opsinspect.ValidateAgentConfig(agent.Config); err != nil {
+		_ = c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}
 
@@ -696,6 +715,10 @@ func (h *CustomAgentHandler) saveAgentUpdate(c *gin.Context, id string, req Upda
 		_ = c.Error(err)
 		return
 	}
+	if err := h.validateAgentProfiles(ctx, req.Config); err != nil {
+		_ = c.Error(err)
+		return
+	}
 	toolWarnings, err := checkAgentAllowedTools(existing.Config.AllowedTools, &req.Config)
 	if err != nil {
 		_ = c.Error(err)
@@ -725,6 +748,10 @@ func (h *CustomAgentHandler) saveAgentUpdate(c *gin.Context, id string, req Upda
 	agent.EnsureDefaults()
 	if err := agent.Config.QuestionSuggestions.Validate(); err != nil {
 		c.Error(errors.NewBadRequestError(err.Error()))
+		return
+	}
+	if err := opsinspect.ValidateAgentConfig(agent.Config); err != nil {
+		_ = c.Error(errors.NewBadRequestError(err.Error()))
 		return
 	}
 
@@ -1082,6 +1109,38 @@ func (h *CustomAgentHandler) GetSuggestedQuestions(c *gin.Context) {
 // Checking at save time is what makes the mistake fixable: a dangling reference
 // only fails when the agent next runs a skill, mid-conversation, as an opaque
 // resolution error with no hint about which agent to edit.
+func (h *CustomAgentHandler) validateAgentProfiles(ctx context.Context, cfg types.CustomAgentConfig) error {
+	if h == nil || h.profileService == nil {
+		return nil
+	}
+	mpID := strings.TrimSpace(cfg.ModelProfileID)
+	rpID := strings.TrimSpace(cfg.RetrievalProfileID)
+	if mpID == "" && rpID == "" {
+		return nil
+	}
+	tenantID, ok := types.TenantIDFromContext(ctx)
+	if !ok {
+		return errors.NewUnauthorizedError("Missing workspace context")
+	}
+	if mpID != "" {
+		if _, err := h.profileService.GetModelProfileCurrentRevision(ctx, tenantID, mpID); err != nil {
+			if err == service.ErrModelProfileNotFound {
+				return errors.NewBadRequestError("所选模型配置集 (model_profile_id) 不存在，请重新选择")
+			}
+			return errors.NewInternalServerError("Failed to verify model profile").WithDetails(err.Error())
+		}
+	}
+	if rpID != "" {
+		if _, err := h.profileService.GetRetrievalProfileCurrentRevision(ctx, tenantID, rpID); err != nil {
+			if err == service.ErrRetrievalProfileNotFound {
+				return errors.NewBadRequestError("所选检索配置集 (retrieval_profile_id) 不存在，请重新选择")
+			}
+			return errors.NewInternalServerError("Failed to verify retrieval profile").WithDetails(err.Error())
+		}
+	}
+	return nil
+}
+
 func (h *CustomAgentHandler) validateAgentSandboxConfig(
 	ctx context.Context, cfg types.CustomAgentConfig,
 ) error {

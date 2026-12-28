@@ -189,6 +189,16 @@ type AgentConfig struct {
 	OpsMode string `json:"-"`
 	// OpsPolicy mirrors CustomAgentConfig.OpsPolicy at runtime.
 	OpsPolicy *OpsPolicy `json:"-"`
+	// CapabilityPackIDs mirrors resolved CapabilityPack IDs at runtime (Phase 3).
+	CapabilityPackIDs []string `json:"-"`
+	// KBSelectionMode mirrors CustomAgentConfig.KBSelectionMode for runtime preconditions (e.g. single-KB conflict reporting).
+	KBSelectionMode string `json:"-"`
+	// ConfiguredKnowledgeBases mirrors CustomAgentConfig.KnowledgeBases before per-request overrides.
+	ConfiguredKnowledgeBases []string `json:"-"`
+	// AllowSearchWithoutRerank mirrors resolved allow_search_without_rerank at runtime.
+	AllowSearchWithoutRerank bool `json:"-"`
+	// BoundaryStrategy mirrors resolved boundary_strategy at runtime.
+	BoundaryStrategy string `json:"-"`
 	// ProductDocs grants the bundled WeKnora documentation tools (runtime only).
 	ProductDocs bool `json:"-"`
 	// WritableKBIDs are the SearchTargets KBs this caller may modify (its own

@@ -58,7 +58,6 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/service/sandboxalloc"
 	"github.com/Tencent/WeKnora/internal/browserskill"
 	"github.com/Tencent/WeKnora/internal/common"
-	"github.com/Tencent/WeKnora/internal/opsinspect"
 	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/database"
 	"github.com/Tencent/WeKnora/internal/datasource"
@@ -97,6 +96,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/models/embedding"
 	"github.com/Tencent/WeKnora/internal/models/limiter" // register built-in vendors
 	"github.com/Tencent/WeKnora/internal/models/utils/ollama"
+	"github.com/Tencent/WeKnora/internal/opsinspect"
 	"github.com/Tencent/WeKnora/internal/qainsights"
 	"github.com/Tencent/WeKnora/internal/router"
 	"github.com/Tencent/WeKnora/internal/sandbox"
@@ -295,6 +295,9 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(service.NewModelService))
 	must(container.Provide(service.NewDatasetService))
 	must(container.Provide(service.NewEvaluationService))
+	must(container.Provide(service.NewAgentEvalRunner))
+	must(container.Provide(service.NewAgentEvalService))
+	must(container.Provide(service.NewAgentProfileService))
 	must(container.Provide(service.NewUserService))
 	must(container.Provide(service.NewSystemSettingService))
 	must(container.Provide(service.NewModelCatalogService))
@@ -719,7 +722,12 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	must(container.Provide(handler.NewAnswerFeedbackHandler))
 	must(container.Provide(handler.NewKnowledgeEvolutionReplayHandler))
 	must(container.Provide(handler.NewMemoryAdminHandler))
-	must(container.Provide(opsinspect.NewService))
+	must(container.Provide(func(db *gorm.DB, cfg *config.Config) (*opsinspect.Service, error) {
+		if cfg != nil && cfg.PromptTemplates != nil && len(cfg.PromptTemplates.OpsPrompts) > 0 {
+			opsinspect.SetPromptTemplates(cfg.PromptTemplates.OpsPrompts)
+		}
+		return opsinspect.NewService(db)
+	}))
 	must(container.Provide(handler.NewOpsInspectHandler))
 	must(container.Provide(handler.NewTagHandler))
 	must(container.Provide(session.NewHandler))
@@ -734,6 +742,8 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	}))
 	must(container.Provide(handler.NewMeEnvVarHandler))
 	must(container.Provide(handler.NewEvaluationHandler))
+	must(container.Provide(handler.NewAgentEvalHandler))
+	must(container.Provide(handler.NewAgentProfileHandler))
 	must(container.Provide(handler.NewInitializationHandler))
 	must(container.Provide(handler.NewAuthHandler))
 	must(container.Provide(service.NewDocumentProgressService))
@@ -840,6 +850,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 	logger.Debugf(ctx, "[Container] Registering IM integration...")
 	must(container.Provide(imPkg.NewService))
 	must(container.Invoke(wireOpsInspect))
+	must(container.Invoke(wireAgentProfiles))
 	must(container.Invoke(registerIMService))
 	must(container.Provide(handler.NewIMHandler))
 	must(container.Provide(handler.NewEmbedChannelHandler))
@@ -2244,6 +2255,28 @@ func wireOpsInspect(
 	}
 	if sessionHandler != nil {
 		sessionHandler.SetOpsInspectService(svc)
+	}
+}
+
+func wireAgentProfiles(
+	profileSvc interfaces.AgentProfileService,
+	sessionSvc interfaces.SessionService,
+	evalRunner *service.AgentEvalRunner,
+	agentHandler *handler.CustomAgentHandler,
+) {
+	if profileSvc == nil {
+		return
+	}
+	if setter, ok := sessionSvc.(interface {
+		SetAgentProfileService(interfaces.AgentProfileService)
+	}); ok {
+		setter.SetAgentProfileService(profileSvc)
+	}
+	if evalRunner != nil {
+		evalRunner.SetAgentProfileService(profileSvc)
+	}
+	if agentHandler != nil {
+		agentHandler.SetAgentProfileService(profileSvc)
 	}
 }
 

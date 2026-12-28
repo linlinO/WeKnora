@@ -100,6 +100,21 @@ func RegisterEvaluationRoutes(r *gin.RouterGroup, handler *handler.EvaluationHan
 	}
 }
 
+// RegisterAgentEvalRoutes registers Agent-level evaluation endpoints (Phase 2).
+// Protected by Admin+ (for JWT users) and run_evaluations capability / full-access (for API keys).
+func RegisterAgentEvalRoutes(r *gin.RouterGroup, h *handler.AgentEvalHandler, g *rbacGuards) {
+	if h == nil {
+		return
+	}
+	agentEvalRoutes := g.apiKeyGroup(r.Group("/agent-evaluations"), apiKeyRunEvaluations(apiKeyFullAccess()))
+	{
+		agentEvalRoutes.POST("", g.Admin(), h.CreateRun)
+		agentEvalRoutes.GET("", g.Admin(), h.ListRuns)
+		agentEvalRoutes.GET("/compare", g.Admin(), h.CompareRuns)
+		agentEvalRoutes.GET("/:id", g.Admin(), h.GetRunDetail)
+	}
+}
+
 func RegisterInitializationRoutes(r *gin.RouterGroup, handler *handler.InitializationHandler, g *rbacGuards) {
 	// 初始化接口
 	// GetCurrentConfigByKB 是只读，Viewer+ 即可（KB 受限 key 可读其范围内的 KB）。
