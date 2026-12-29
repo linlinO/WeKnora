@@ -101,12 +101,12 @@ func (s *modelService) resolveWeKnoraCloudCredentials(ctx context.Context, param
 func (s *modelService) CreateModel(ctx context.Context, model *types.Model) error {
 	logger.Infof(ctx, "Creating model: %s, type: %s, source: %s", model.Name, model.Type, model.Source)
 
-	// Handle remote models (e.g., OpenAI, Azure)
-	if model.Source == types.ModelSourceRemote {
-		logger.Info(ctx, "Remote model detected, setting status to active")
+	// Handle remote models (e.g., OpenAI, Azure) and external CLI sidecar models.
+	if model.Source == types.ModelSourceRemote || model.Source == types.ModelSourceCLI {
+		logger.Infof(ctx, "%s model detected, setting status to active", model.Source)
 		model.Status = types.ModelStatusActive
 
-		logger.Info(ctx, "Saving remote model to repository")
+		logger.Info(ctx, "Saving model to repository")
 		err := s.repo.Create(ctx, model)
 		if err != nil {
 			logger.ErrorWithFields(ctx, err, map[string]interface{}{
@@ -116,7 +116,7 @@ func (s *modelService) CreateModel(ctx context.Context, model *types.Model) erro
 			return err
 		}
 
-		logger.Infof(ctx, "Remote model created successfully: %s", model.ID)
+		logger.Infof(ctx, "Model created successfully: %s", model.ID)
 		return nil
 	}
 

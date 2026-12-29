@@ -7,9 +7,11 @@
     :confirm-disabled="formData.provider === 'weknoracloud' && wkcCredentialState !== 'configured'"
     @update:visible="(v: boolean) => dialogVisible = v" @confirm="handleConfirm" @cancel="handleCancel">
 
-    <template v-if="formData.source === 'remote'" #footer-left>
+    <template v-if="formData.source === 'remote' || formData.source === 'cli'" #footer-left>
       <t-button variant="outline" @click="checkRemoteAPI" :loading="checking"
-        :disabled="saving || !formData.modelName || (!formData.baseUrl && formData.provider !== 'weknoracloud') || (formData.provider === 'weknoracloud' && wkcCredentialState !== 'configured')">
+        :disabled="formData.source === 'cli'
+          ? (saving || !formData.modelName || !formData.cliProvider)
+          : (saving || !formData.modelName || (!formData.baseUrl && formData.provider !== 'weknoracloud') || (formData.provider === 'weknoracloud' && wkcCredentialState !== 'configured'))">
         <template #icon>
           <t-icon v-if="!checking && remoteChecked && remoteAvailable" name="check-circle-filled"
             class="status-icon available" />
@@ -28,7 +30,7 @@
         <strong>{{ $t('modelSettings.toasts.saveFailed') }}</strong>
         <div class="connection-result__details" tabindex="0">{{ saveError }}</div>
       </div>
-      <div v-if="formData.source === 'remote'" class="connection-feedback" aria-live="polite">
+      <div v-if="formData.source === 'remote' || formData.source === 'cli'" class="connection-feedback" aria-live="polite">
         <p class="connection-hint">{{ $t(isEdit ? 'model.editor.testDraftEditHint' : 'model.editor.testDraftHint') }}</p>
         <p v-if="remoteStale" class="connection-hint">{{ $t('model.editor.testStale') }}</p>
         <div v-if="remoteChecked && !remoteAvailable" class="connection-result error">
@@ -105,6 +107,18 @@
               <t-icon name="server" class="source-option__icon" />
               <span class="source-option__label">{{ $t('model.editor.sourceLocal') }}</span>
             </button>
+            <button
+              v-if="activeModelType === 'chat' && (authStore.hasRole('admin') || authStore.isSystemAdmin || formData.source === 'cli')"
+              type="button"
+              class="source-option"
+              :class="{ 'is-active': formData.source === 'cli' }"
+              role="radio"
+              :aria-checked="formData.source === 'cli'"
+              @click="selectCLISource"
+            >
+              <t-icon name="terminal" class="source-option__icon" />
+              <span class="source-option__label">{{ $t('model.editor.sourceCLI') }}</span>
+            </button>
           </div>
 
           <!-- Ollama不可用时的提示信息 -->
@@ -117,6 +131,54 @@
               {{ $t('model.editor.goToOllamaSettings') }}
             </t-button>
           </div>
+        </div>
+
+        <!-- CLI Sidecar 模型配置 -->
+        <div v-if="formData.source === 'cli'" class="form-item">
+          <div class="form-item">
+            <label class="form-label required">{{ $t('model.cli.providerLabel') }}</label>
+            <t-select v-model="formData.cliProvider" @change="handleCLIProviderChange">
+              <t-option value="codex" label="OpenAI Codex (codex)" />
+              <t-option value="agy" label="Antigravity (agy)" />
+              <t-option value="claude" label="Claude Code (claude)" />
+            </t-select>
+          </div>
+          <div class="form-item">
+            <label class="form-label required">{{ $t('model.modelName') }}</label>
+            <div class="model-select-row">
+              <t-select
+                v-model="formData.modelName"
+                :loading="loadingCLIModels"
+                filterable
+                creatable
+                :placeholder="$t('model.cli.modelPlaceholder')"
+              >
+                <t-option v-for="m in cliModels" :key="m.id" :value="m.id" :label="m.label || m.id" />
+              </t-select>
+              <t-button variant="text" size="small" :loading="loadingCLIModels" @click="loadCLIModels" class="refresh-btn">
+                <t-icon name="refresh" />
+                {{ $t('model.editor.refreshList') }}
+              </t-button>
+            </div>
+          </div>
+          <div class="form-item">
+            <label class="form-label">{{ $t('model.cli.reasoningEffortLabel') }}</label>
+            <t-select v-model="formData.cliReasoningEffort" clearable :placeholder="$t('model.cli.reasoningEffortPlaceholder')">
+              <t-option value="low" label="low" />
+              <t-option value="medium" label="medium" />
+              <t-option value="high" label="high" />
+            </t-select>
+          </div>
+          <div v-if="authStore.hasRole('admin') || authStore.isSystemAdmin" class="form-item">
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+              <label class="form-label" style="margin:0;">{{ $t('model.cli.accountTitle') }}</label>
+              <t-button size="small" variant="outline" @click="showCLIAccountInline = !showCLIAccountInline">
+                {{ showCLIAccountInline ? $t('common.collapse') : $t('model.cli.manageAccounts') }}
+              </t-button>
+            </div>
+            <CLIAccountManager v-if="showCLIAccountInline" @auth-updated="handleCLIAuthUpdated" />
+          </div>
+          <p class="form-desc">{{ $t('model.cli.agentModeHint') }}</p>
         </div>
 
         <!-- Ollama 本地模型选择器 -->
@@ -634,7 +696,10 @@ import {
 } from '@/api/model'
 import { useI18n } from 'vue-i18n'
 import { useUIStore } from '@/stores/ui'
+import { useAuthStore } from '@/stores/auth'
 import { useModelProvidersStore } from '@/stores/modelProviders'
+import CLIAccountManager from './CLIAccountManager.vue'
+import { listCLIModels, testCLIConnection, type CLIModelInfo, type CLIProviderID } from '@/api/cliBridge'
 import {
   credentialLabelForModelType,
   extraFieldLabel,
@@ -667,7 +732,9 @@ interface CustomHeaderItem {
 interface ModelFormData {
   id: string
   name: string
-  source: 'local' | 'remote'
+  source: 'local' | 'remote' | 'cli'
+  cliProvider?: CLIProviderID
+  cliReasoningEffort?: string
   provider?: string // Provider identifier: openai, aliyun, zhipu, generic, etc.
   modelName: string
   displayName?: string
@@ -736,6 +803,10 @@ interface Props {
 
 const { t, locale } = useI18n()
 const uiStore = useUIStore()
+const authStore = useAuthStore()
+const loadingCLIModels = ref(false)
+const cliModels = ref<CLIModelInfo[]>([])
+const showCLIAccountInline = ref(false)
 const providersStore = useModelProvidersStore()
 
 const props = withDefaults(defineProps<Props>(), {
@@ -1322,6 +1393,8 @@ const formData = ref<ModelFormData>({
   id: '',
   name: '',
   source: 'remote',
+  cliProvider: 'codex',
+  cliReasoningEffort: '',
   provider: 'generic',
   modelName: '',
   displayName: '',
@@ -1525,6 +1598,8 @@ const initializeVisibleForm = (val: boolean) => {
         const loadedSpec = props.modelData.spec || null
         formData.value = {
           ...props.modelData,
+          cliProvider: (props.modelData as any).cliProvider || (props.modelData.provider === 'agy' || props.modelData.provider === 'claude' || props.modelData.provider === 'codex' ? props.modelData.provider : 'codex'),
+          cliReasoningEffort: (props.modelData as any).cliReasoningEffort || '',
           apiKey: '',
           appSecret: '',
           extraConfig: loadedExtra,
@@ -1556,6 +1631,9 @@ const initializeVisibleForm = (val: boolean) => {
       // 如果当前 provider 是 WeKnoraCloud，检查凭证状态
       if (formData.value.provider === 'weknoracloud') {
         checkWkcCredentialStatus()
+      }
+      if (formData.value.source === 'cli') {
+        void loadCLIModels()
       }
     } finally {
       nextTick(() => {
@@ -1607,6 +1685,8 @@ const resetForm = () => {
     id: generateId(),
     name: '', // 保留字段但不使用，保存时用 modelName
     source: 'remote',
+  cliProvider: 'codex',
+  cliReasoningEffort: '',
     provider: 'generic',
     modelName: '',
     displayName: '',
@@ -1629,6 +1709,7 @@ const resetForm = () => {
   }
   catalogFilled.value = {}
   advancedOpen.value = false
+  showCLIAccountInline.value = false
   saveError.value = ''
   searchKeyword.value = ''
   invalidateConnectionTest(false)
@@ -1877,9 +1958,75 @@ const buildExtraConfig = (): Record<string, string> => {
   return out
 }
 
-// 检查 Remote API 连接（根据模型类型调用不同的接口）
+const selectCLISource = () => {
+  formData.value.source = 'cli'
+  if (!formData.value.cliProvider) {
+    formData.value.cliProvider = 'codex'
+  }
+  formData.value.provider = formData.value.cliProvider
+  void loadCLIModels()
+}
+
+const handleCLIProviderChange = () => {
+  formData.value.provider = formData.value.cliProvider || 'codex'
+  formData.value.modelName = ''
+  void loadCLIModels()
+}
+
+const handleCLIAuthUpdated = (provider: CLIProviderID) => {
+  if (formData.value.source === 'cli' && formData.value.cliProvider === provider) {
+    void loadCLIModels()
+  }
+}
+
+const loadCLIModels = async () => {
+  const provider = (formData.value.cliProvider || 'codex') as CLIProviderID
+  loadingCLIModels.value = true
+  try {
+    const resp = await listCLIModels(provider)
+    cliModels.value = resp.models || []
+    if (!formData.value.modelName && resp.default_model) {
+      formData.value.modelName = resp.default_model
+    }
+  } catch {
+    cliModels.value = []
+  } finally {
+    loadingCLIModels.value = false
+  }
+}
+
+// 检查 Remote API 或 CLI Sidecar 连接（根据模型类型调用不同的接口）
 const checkRemoteAPI = async () => {
   if (checking.value || saving.value) return
+  if (formData.value.source === 'cli') {
+    if (!formData.value.modelName || !formData.value.cliProvider) {
+      MessagePlugin.warning(t('model.editor.validation.modelNameRequired'))
+      return
+    }
+    const revision = ++connectionRevision
+    checking.value = true
+    remoteChecked.value = false
+    remoteMessage.value = ''
+    try {
+      const result = await testCLIConnection({
+        provider: formData.value.cliProvider,
+        model_name: formData.value.modelName,
+        reasoning_effort: formData.value.cliReasoningEffort || undefined,
+      })
+      if (revision !== connectionRevision) return
+      remoteChecked.value = true
+      remoteAvailable.value = Boolean(result.available)
+      remoteMessage.value = result.message || ''
+    } catch (error: any) {
+      if (revision !== connectionRevision) return
+      remoteChecked.value = true
+      remoteAvailable.value = false
+      remoteMessage.value = error?.message || t('model.editor.connectionConfigError')
+    } finally {
+      if (revision === connectionRevision) checking.value = false
+    }
+    return
+  }
   if (!formData.value.modelName || (!formData.value.baseUrl && formData.value.provider !== 'weknoracloud')) {
     MessagePlugin.warning(t('model.editor.fillModelAndUrl'))
     return

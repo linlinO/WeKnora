@@ -19,6 +19,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/handler"
 	"github.com/Tencent/WeKnora/internal/handler/session"
 	"github.com/Tencent/WeKnora/internal/logger"
+	"github.com/Tencent/WeKnora/internal/cliagent"
 	"github.com/Tencent/WeKnora/internal/mcpserver"
 	"github.com/Tencent/WeKnora/internal/middleware"
 	"github.com/Tencent/WeKnora/internal/tracing/langfuse"
@@ -104,6 +105,7 @@ type RouterParams struct {
 	MemoryHandler                *handler.MemoryHandler
 	MemoryAdminHandler           *handler.MemoryAdminHandler
 	OpsInspectHandler            *handler.OpsInspectHandler
+	CLIBridgeHandler             *handler.CLIBridgeHandler
 	QAInsightsHandler            *handler.QAInsightsHandler
 	AutomationHandler            *handler.AutomationHandler
 	HostSandbox                  service.HostSandboxManager
@@ -199,6 +201,11 @@ func NewRouter(params RouterParams) *gin.Engine {
 		params.StorageBackendResolver,
 		params.ResourceCatalog,
 	)
+
+	// Ephemeral per-run reverse MCP surface for weknora-cli-sidecar.
+	// Authenticated solely by a 256-bit random Bearer token matching :token,
+	// destroyed immediately when the AgentEngine turn finishes.
+	r.POST("/internal/cli-mcp/:token", cliagent.DefaultMCPBridge().HandleHTTP)
 
 	// Workspace MCP server surface (/mcp/:endpoint_id): bearer-token auth per
 	// endpoint, so it must precede the global Auth middleware.
@@ -349,6 +356,7 @@ func NewRouter(params RouterParams) *gin.Engine {
 		RegisterMemoryRoutes(v1, params.MemoryHandler, rbacGuards)
 		RegisterMemoryAdminRoutes(v1, params.MemoryAdminHandler, rbacGuards)
 		RegisterOpsInspectRoutes(v1, params.OpsInspectHandler, rbacGuards)
+		RegisterCLIBridgeRoutes(v1, params.CLIBridgeHandler, rbacGuards)
 		RegisterQAInsightsRoutes(v1, params.QAInsightsHandler, rbacGuards)
 		RegisterAutomationRoutes(v1, params.AutomationHandler, rbacGuards)
 		RegisterChunkerDebugRoutes(v1, rbacGuards)

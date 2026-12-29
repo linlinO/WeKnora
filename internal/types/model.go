@@ -96,6 +96,7 @@ type ModelSource string
 const (
 	ModelSourceLocal       ModelSource = "local"        // Local model
 	ModelSourceRemote      ModelSource = "remote"       // Remote model
+	ModelSourceCLI         ModelSource = "cli"          // Native CLI model via external sidecar
 	ModelSourceAliyun      ModelSource = "aliyun"       // Aliyun DashScope model
 	ModelSourceZhipu       ModelSource = "zhipu"        // Zhipu model
 	ModelSourceVolcengine  ModelSource = "volcengine"   // Volcengine model
@@ -158,6 +159,14 @@ type ModelParameters struct {
 	// flags and the flat protocol compat object. Everything omitted is
 	// inherited from the vendor catalog (see internal/models/catalog).
 	Spec *ModelSpecOverride `yaml:"spec,omitempty" json:"spec,omitempty"`
+	// CLI configures a native CLI model routed through weknora-cli-sidecar.
+	CLI *CLIModelParameters `yaml:"cli,omitempty" json:"cli,omitempty"`
+}
+
+// CLIModelParameters configures a ModelSourceCLI row backed by weknora-cli-sidecar.
+type CLIModelParameters struct {
+	Provider        string `yaml:"provider"                   json:"provider"`
+	ReasoningEffort string `yaml:"reasoning_effort,omitempty" json:"reasoning_effort,omitempty"`
 }
 
 // ModelSpecOverride is the per-row slice of a catalog model entry that an

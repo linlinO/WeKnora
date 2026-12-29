@@ -52,7 +52,7 @@ export interface ModelConfig {
   name: string;
   display_name?: string;
   type: 'KnowledgeQA' | 'Embedding' | 'Rerank' | 'VLLM' | 'ASR';
-  source: 'local' | 'remote';
+  source: 'local' | 'remote' | 'cli';
   description?: string;
   parameters: {
     base_url?: string;
@@ -84,6 +84,11 @@ export interface ModelConfig {
     app_secret?: string;
     // Per-model catalog override (protocol, limits, protocol compat knobs).
     spec?: ModelSpecOverride;
+    // Native CLI sidecar settings (only for source === 'cli').
+    cli?: {
+      provider: 'codex' | 'agy' | 'claude';
+      reasoning_effort?: string;
+    };
   };
   // Catalog view (chat / VLM remote models only): protocol, thinking levels,
   // context window. Computed by the backend from provider + name + overrides.

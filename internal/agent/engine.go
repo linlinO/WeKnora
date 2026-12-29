@@ -738,6 +738,9 @@ func (e *AgentEngine) executeLoop(
 		e.emitCompletionEvent(context.WithoutCancel(ctx), state, sessionID, messageID, startTime)
 	}
 	defer emitCompletion()
+	if cliExec, ok := chat.UnwrapCLIAgent(e.chatModel); ok {
+		return e.executeCLIAgent(ctx, cliExec, state, query, messages, tools, sessionID, messageID)
+	}
 	if e.collaboration != nil {
 		defer func() {
 			b := e.collaboration

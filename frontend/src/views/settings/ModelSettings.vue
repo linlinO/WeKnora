@@ -27,6 +27,18 @@
         </div>
         <div class="model-header-actions">
           <t-button
+            v-if="authStore.hasRole('admin') || authStore.isSystemAdmin"
+            type="button"
+            theme="default"
+            variant="text"
+            size="small"
+            class="model-header-action"
+            @click="showCLIAccountDrawer = true"
+          >
+            <template #icon><t-icon name="terminal" /></template>
+            {{ $t('model.cli.manageAccounts') }}
+          </t-button>
+          <t-button
             v-if="authStore.isSystemAdmin"
             type="button"
             theme="default"
@@ -59,6 +71,15 @@
       </div>
       <p class="section-description">{{ $t('modelSettings.description') }}</p>
     </div>
+
+    <t-dialog
+      v-model:visible="showCLIAccountDrawer"
+      :header="$t('model.cli.accountTitle')"
+      width="680px"
+      :footer="false"
+    >
+      <CLIAccountManager />
+    </t-dialog>
 
     <div class="model-tabbar" data-guide="settings-models">
       <t-tabs v-model="activeTypeFilter" class="model-type-tabs">
@@ -320,6 +341,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useAssistantPageContext } from '@/composables/useAssistantPageContext'
 import { useAssistantStore, type AssistantModelDraft } from '@/stores/assistant'
 import ModelEditorDialog from '@/components/ModelEditorDialog.vue'
+import CLIAccountManager from '@/components/CLIAccountManager.vue'
 import ModelDebugDrawer from '@/components/ModelDebugDrawer.vue'
 import {
   listModels,
@@ -365,6 +387,7 @@ type FilterType = 'all' | ModelType
 
 const showDialog = ref(false)
 const showDebugDrawer = ref(false)
+const showCLIAccountDrawer = ref(false)
 const showUsageDialog = ref(false)
 const usageConflict = ref<ModelUsageDetails | null>(null)
 const usageConflictModelName = ref('')
@@ -422,6 +445,8 @@ function convertToLegacyFormat(model: ModelConfig) {
     baseUrl: model.parameters.base_url || '',
     apiKey: '',
     provider: model.parameters.provider || '',
+    cliProvider: model.parameters.cli?.provider || (model.source === 'cli' ? model.parameters.provider : undefined),
+    cliReasoningEffort: model.parameters.cli?.reasoning_effort || '',
     dimension: model.parameters.embedding_parameters?.dimension,
     supportsDimensionOverride: model.parameters.embedding_parameters?.supports_dimension_override || false,
     isBuiltin: model.is_builtin || false,
@@ -519,6 +544,10 @@ const vendorIcon = (model: any): string => {
 //            want OpenAI compatibility", they just pasted a base URL).
 const vendorLabel = (model: any): string => {
   if (model.source === 'local') return 'Ollama'
+  if (model.source === 'cli') {
+    const p = model.cliProvider || model.provider || 'cli'
+    return `CLI · ${p}`
+  }
   if (model.provider === 'generic') {
     return t('modelSettings.source.custom')
   }
@@ -586,7 +615,7 @@ const openAddDialog = () => {
 // Tenant Admin+ manages tenant models; only SystemAdmin manages shared
 // built-in models. The backend repeats this distinction authoritatively.
 const canEditModel = (model: any) =>
-  model.isBuiltin ? authStore.isSystemAdmin : authStore.hasRole('admin')
+  model.isBuiltin ? authStore.isSystemAdmin : (authStore.hasRole('admin') || authStore.isSystemAdmin)
 
 const isModelCardClickable = (model: any) => canEditModel(model)
 
@@ -595,7 +624,7 @@ const canManageModel = (model: any) => canEditModel(model)
 // Built-in lifecycle remains deployment-managed (YAML / SQL). The UI only
 // exposes configuration and credential editing to SystemAdmin.
 const canDeleteModel = (model: any) =>
-  authStore.hasRole('admin') && !model.isBuiltin
+  (authStore.hasRole('admin') || authStore.isSystemAdmin) && !model.isBuiltin
 
 const onModelCardClick = (event: Event, type: ModelType, model: any) => {
   if (!isModelCardClickable(model)) return
@@ -719,6 +748,15 @@ const handleModelSave = async (modelData: any) => {
     }
     const specFields = Object.keys(baseSpec).length > 0 ? { spec: baseSpec } : {}
 
+    const cliFields = modelData.source === 'cli'
+      ? {
+          cli: {
+            provider: modelData.cliProvider || modelData.provider || 'codex',
+            ...(modelData.cliReasoningEffort ? { reasoning_effort: modelData.cliReasoningEffort } : {}),
+          },
+        }
+      : {}
+
     const apiModelData: ModelConfig = {
       name: modelData.modelName.trim(),
       display_name: modelData.displayName?.trim() || '',
@@ -726,10 +764,11 @@ const handleModelSave = async (modelData: any) => {
       source: modelData.source,
       description: '',
       parameters: {
-        base_url: modelData.baseUrl?.trim() || '',
+        base_url: modelData.source === 'cli' ? '' : (modelData.baseUrl?.trim() || ''),
         ...apiKeyFields,
         ...appSecretFields,
-        provider: modelData.provider || '',
+        provider: modelData.source === 'cli' ? (modelData.cliProvider || modelData.provider || 'codex') : (modelData.provider || ''),
+        ...cliFields,
         ...extraConfigFields,
         ...(Object.keys(customHeadersMap).length > 0 ? { custom_headers: customHeadersMap } : {}),
         ...(saveType === 'embedding' && modelData.dimension ? {

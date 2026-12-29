@@ -220,6 +220,7 @@ type ModelParametersDTO struct {
 	MaxConcurrency      int                       `json:"max_concurrency,omitempty"`
 	AppID               string                    `json:"app_id,omitempty"`
 	Spec                *types.ModelSpecOverride  `json:"spec,omitempty"`
+	CLI                 *types.CLIModelParameters `json:"cli,omitempty"`
 }
 
 // NewModelResponse converts a stored Model into its response shape.
@@ -244,6 +245,7 @@ func NewModelResponse(ctx context.Context, m *types.Model) *ModelResponse {
 		MaxConcurrency:      m.Parameters.MaxConcurrency,
 		AppID:               m.Parameters.AppID,
 		Spec:                m.Parameters.Spec,
+		CLI:                 m.Parameters.CLI,
 	}
 	canManageBuiltin := m.IsBuiltin && types.IsSystemAdminFromContext(ctx)
 	if !CanViewIntegrationSecrets(ctx) && !canManageBuiltin {

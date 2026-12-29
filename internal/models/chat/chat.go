@@ -92,6 +92,8 @@ type ChatConfig struct {
 	AppSecret     string // 加密值，由工厂函数调用方传入，在使用前已解密
 	// Spec carries per-row catalog overrides (protocol, compat, levels).
 	Spec *types.ModelSpecOverride
+	// CLI carries native CLI sidecar settings for ModelSourceCLI.
+	CLI *types.CLIModelParameters
 }
 
 // ConfigFromModel 根据 types.Model 构造 ChatConfig。
@@ -116,6 +118,7 @@ func ConfigFromModel(m *types.Model, appID, appSecret string) *ChatConfig {
 		AppID:          appID,
 		AppSecret:      appSecret,
 		Spec:           m.Parameters.Spec,
+		CLI:            m.Parameters.CLI,
 	}
 }
 
@@ -128,6 +131,8 @@ func NewChat(config *ChatConfig, ollamaService *ollama.OllamaService) (Chat, err
 		c, err = NewOllamaChat(config, ollamaService)
 	case string(types.ModelSourceRemote):
 		c, err = NewRemoteChat(config)
+	case string(types.ModelSourceCLI):
+		c, err = NewCLIChat(config)
 	default:
 		return nil, fmt.Errorf("unsupported chat model source: %s", config.Source)
 	}

@@ -729,6 +729,7 @@ func BuildContainer(container *dig.Container) *dig.Container {
 		return opsinspect.NewService(db)
 	}))
 	must(container.Provide(handler.NewOpsInspectHandler))
+	must(container.Provide(handler.NewCLIBridgeHandler))
 	must(container.Provide(handler.NewTagHandler))
 	must(container.Provide(session.NewHandler))
 	must(container.Provide(handler.NewMessageHandler))

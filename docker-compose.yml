@@ -413,6 +413,11 @@ services:
       # 已废弃：解析模式改在数据源编辑页按数据源配置（默认 blocks）。此变量仅在
       # 数据源未配置 parse_mode 时回退读取并打印弃用警告，后续版本将移除。
       - FEISHU_DOCX_PARSE_MODE=${FEISHU_DOCX_PARSE_MODE:-}
+      # Native CLI sidecar integration (codex + agy + claude)
+      - WEKNORA_CLI_SIDECAR_URL=${WEKNORA_CLI_SIDECAR_URL:-}
+      - WEKNORA_CLI_SIDECAR_SECRET=${WEKNORA_CLI_SIDECAR_SECRET:-}
+      - WEKNORA_CLI_ALLOW_ONLINE_LOGIN=${WEKNORA_CLI_ALLOW_ONLINE_LOGIN:-false}
+      - WEKNORA_INTERNAL_BASE_URL=${WEKNORA_INTERNAL_BASE_URL:-http://app:8080}
     depends_on:
       redis:
         condition: service_started
@@ -611,6 +616,43 @@ services:
       - ODL_HYBRID_EXTRA_ARGS=${ODL_HYBRID_EXTRA_ARGS:---no-ocr}
     networks:
       - docreader-network
+    restart: unless-stopped
+
+  # Optional native CLI sidecar (codex + agy + claude).
+  # Decoupled from WeKnora-app so CLIs can be upgraded independently without rebuilding app.
+  # Start with: docker compose --profile cli-sidecar up -d --build cli-sidecar
+  cli-sidecar:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.cli-sidecar
+      args:
+        CODEX_VERSION: ${CLI_CODEX_VERSION:-latest}
+        CLAUDE_VERSION: ${CLI_CLAUDE_VERSION:-latest}
+        WITH_AGY: ${CLI_WITH_AGY:-1}
+        AGY_INSTALL_URL: ${CLI_AGY_INSTALL_URL:-https://antigravity.google/cli/install.sh}
+        AGY_REQUIRED: ${CLI_AGY_REQUIRED:-0}
+        NPM_REGISTRY: ${CLI_NPM_REGISTRY:-}
+    image: weknora-cli-sidecar:local
+    container_name: WeKnora-cli-sidecar
+    profiles:
+      - cli-sidecar
+    expose:
+      - "8318"
+    environment:
+      - CLI_SIDECAR_ADDR=:8318
+      - CLI_SIDECAR_AUTH_DIR=/data/cli-auth
+      - CLI_SIDECAR_SECRET=${WEKNORA_CLI_SIDECAR_SECRET:-}
+      - CLI_SIDECAR_ALLOW_ONLINE_LOGIN=${CLI_SIDECAR_ALLOW_ONLINE_LOGIN:-false}
+      - CLI_SIDECAR_ALLOWED_PROVIDERS=${CLI_SIDECAR_ALLOWED_PROVIDERS:-codex,agy,claude}
+      - CLI_CLAUDE_MODELS=${CLI_CLAUDE_MODELS:-}
+      - HTTP_PROXY=${CLI_HTTP_PROXY:-}
+      - HTTPS_PROXY=${CLI_HTTPS_PROXY:-}
+      - NO_PROXY=${CLI_NO_PROXY:-localhost,127.0.0.1,app,WeKnora-app,cli-sidecar}
+      - no_proxy=${CLI_NO_PROXY:-localhost,127.0.0.1,app,WeKnora-app,cli-sidecar}
+    volumes:
+      - ./data/cli-auth:/data/cli-auth
+    networks:
+      - WeKnora-network
     restart: unless-stopped
 
   # 修改的PostgreSQL配置

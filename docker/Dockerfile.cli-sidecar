@@ -1,0 +1,92 @@
+# Lightweight standalone Sidecar for WeKnora native CLI models (codex + agy + claude).
+# Decoupled from WeKnora-app so CLIs can be upgraded independently without rebuilding the main image.
+#
+# Build:
+#   docker build -f docker/Dockerfile.cli-sidecar -t weknora-cli-sidecar:latest .
+#
+# Optional build args:
+#   CODEX_VERSION=latest          (@openai/codex npm version)
+#   CLAUDE_VERSION=latest         (@anthropic-ai/claude-code npm version)
+#   WITH_AGY=1                    (1 = download Antigravity CLI at build time)
+#   AGY_INSTALL_URL=https://antigravity.google/cli/install.sh
+#   AGY_REQUIRED=0                (1 = fail build if agy download fails)
+#   NPM_REGISTRY=""               (optional mirror, e.g. https://registry.npmmirror.com)
+#   HTTP_PROXY / HTTPS_PROXY      (optional build-time proxy)
+
+ARG GO_IMAGE=golang:1.26-bookworm
+ARG NODE_IMAGE=node:22-bookworm-slim
+
+FROM ${GO_IMAGE} AS builder
+
+WORKDIR /src
+# internal/clisidecar and cmd/weknora-cli-sidecar use only the Go stdlib,
+# so a minimal go.mod avoids downloading the main app's dependency tree.
+RUN printf 'module github.com/Tencent/WeKnora\n\ngo 1.26\n' > go.mod
+COPY internal/clisidecar ./internal/clisidecar
+COPY cmd/weknora-cli-sidecar ./cmd/weknora-cli-sidecar
+
+ARG TARGETARCH=amd64
+RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" \
+    go build -trimpath -ldflags="-s -w" -o /out/weknora-cli-sidecar ./cmd/weknora-cli-sidecar
+
+FROM ${NODE_IMAGE}
+
+ARG CODEX_VERSION=latest
+ARG CLAUDE_VERSION=latest
+ARG WITH_AGY=1
+ARG AGY_INSTALL_URL=https://antigravity.google/cli/install.sh
+ARG AGY_REQUIRED=0
+ARG NPM_REGISTRY=""
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash \
+      ca-certificates \
+      curl \
+      git \
+      tini \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install latest official Codex and Claude Code CLIs via npm.
+RUN if [ -n "${NPM_REGISTRY}" ]; then npm config set registry "${NPM_REGISTRY}"; fi \
+    && npm install -g "@openai/codex@${CODEX_VERSION}" "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
+    && npm cache clean --force \
+    && (codex --version || true) \
+    && (claude --version || true)
+
+# Download latest Antigravity CLI (agy) when enabled.
+# Uses AGY_REQUIRED=0 by default so offline/restricted builds still succeed and can mount agy at runtime.
+RUN if [ "${WITH_AGY}" = "1" ]; then \
+      if curl -fsSL --connect-timeout 15 --max-time 60 "${AGY_INSTALL_URL}" -o /tmp/install-agy.sh \
+         && timeout 180 bash /tmp/install-agy.sh; then \
+        rm -f /tmp/install-agy.sh; \
+        if [ -x /root/.local/bin/agy ]; then \
+          ln -sf /root/.local/bin/agy /usr/local/bin/agy; \
+        fi; \
+        (agy --version || true); \
+      else \
+        rm -f /tmp/install-agy.sh; \
+        if [ "${AGY_REQUIRED}" = "1" ]; then \
+          echo "ERROR: failed to download agy from ${AGY_INSTALL_URL}" >&2; \
+          exit 1; \
+        fi; \
+        echo "WARN: failed to download agy from ${AGY_INSTALL_URL}; continuing without bundled agy (mount /usr/local/bin/agy at runtime)" >&2; \
+      fi; \
+    fi
+
+COPY --from=builder /out/weknora-cli-sidecar /usr/local/bin/weknora-cli-sidecar
+RUN chmod 0755 /usr/local/bin/weknora-cli-sidecar \
+    && mkdir -p /data/cli-auth/codex /data/cli-auth/agy/.gemini /data/cli-auth/claude
+
+ENV CLI_SIDECAR_ADDR=":8318"
+ENV CLI_SIDECAR_AUTH_DIR="/data/cli-auth"
+ENV CLI_SIDECAR_ALLOW_ONLINE_LOGIN="false"
+ENV CLI_SIDECAR_ALLOWED_PROVIDERS="codex,agy,claude"
+ENV NO_PROXY="localhost,127.0.0.1,app,WeKnora-app,cli-sidecar"
+ENV no_proxy="localhost,127.0.0.1,app,WeKnora-app,cli-sidecar"
+
+EXPOSE 8318
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -sf http://127.0.0.1:8318/healthz || exit 1
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/weknora-cli-sidecar"]

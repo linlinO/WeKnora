@@ -244,6 +244,15 @@ var registry = map[string]settingSpec{
 			"每次创建空间时实时读取，修改后立即生效。默认 false（不自动创建，需通过 API Key 管理显式创建）。",
 	},
 	// tenant.auto_accept_invitation: invite = auto-join switch (default false).
+	"cli.allow_online_login": {
+		Type:     "bool",
+		EnvName:  "WEKNORA_CLI_ALLOW_ONLINE_LOGIN",
+		Default:  false,
+		Category: "models",
+		Description: "是否允许系统管理员通过 Web UI 在线登录 CLI Sidecar 账号（codex / agy / claude）。" +
+			"需同时在 Sidecar（CLI_SIDECAR_ALLOW_ONLINE_LOGIN=true）与主服务环境变量（WEKNORA_CLI_ALLOW_ONLINE_LOGIN=true）放行后才会真正开启；" +
+			"账号登录完成后可随时关闭此开关，不影响已登录模型的正常推理与续期。",
+	},
 	"tenant.auto_accept_invitation": {
 		Type:     "bool",
 		EnvName:  "WEKNORA_TENANT_AUTO_ACCEPT_INVITATION",

@@ -12,6 +12,7 @@ import (
 	modelruntime "github.com/Tencent/WeKnora/internal/models/runtime"
 
 	"github.com/Tencent/WeKnora/internal/application/service"
+	"github.com/Tencent/WeKnora/internal/clisidecar"
 	"github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/handler/dto"
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -90,17 +91,28 @@ func (h *ModelHandler) CreateModel(c *gin.Context) {
 	logger.Infof(ctx, "Creating model, Tenant ID: %d, Model name: %s, Model type: %s",
 		tenantID, secutils.SanitizeForLog(req.Name), secutils.SanitizeForLog(string(req.Type)))
 
-	// SSRF validation for model BaseURL
-	if req.Parameters.BaseURL != "" {
-		if err := secutils.ValidateURLForSSRF(req.Parameters.BaseURL); err != nil {
-			logger.Warnf(ctx, "SSRF validation failed for model BaseURL: %v", err)
-			c.Error(errors.NewBadRequestError(secutils.FormatSSRFError("Base URL", req.Parameters.BaseURL, err)))
+	if req.Source == types.ModelSourceCLI {
+		if err := validateAndNormalizeCLIModel(ctx, req.Type, &req.Parameters); err != nil {
+			if appErr, ok := errors.IsAppError(err); ok {
+				_ = c.Error(appErr)
+			} else {
+				_ = c.Error(errors.NewBadRequestError(err.Error()))
+			}
 			return
 		}
-	}
-	if err := validateCatalogParameters(req.Name, req.Type, &req.Parameters); err != nil {
-		_ = c.Error(errors.NewBadRequestError(err.Error()))
-		return
+	} else {
+		// SSRF validation for model BaseURL
+		if req.Parameters.BaseURL != "" {
+			if err := secutils.ValidateURLForSSRF(req.Parameters.BaseURL); err != nil {
+				logger.Warnf(ctx, "SSRF validation failed for model BaseURL: %v", err)
+				c.Error(errors.NewBadRequestError(secutils.FormatSSRFError("Base URL", req.Parameters.BaseURL, err)))
+				return
+			}
+		}
+		if err := validateCatalogParameters(req.Name, req.Type, &req.Parameters); err != nil {
+			_ = c.Error(errors.NewBadRequestError(err.Error()))
+			return
+		}
 	}
 
 	model := &types.Model{
@@ -804,14 +816,6 @@ func (h *ModelHandler) UpdateModel(c *gin.Context) {
 	}
 	model.Description = req.Description
 
-	// SSRF validation for updated model BaseURL
-	if req.Parameters.BaseURL != "" {
-		if err := secutils.ValidateURLForSSRF(req.Parameters.BaseURL); err != nil {
-			logger.Warnf(ctx, "SSRF validation failed for model BaseURL: %v", err)
-			c.Error(errors.NewBadRequestError(secutils.FormatSSRFError("Base URL", req.Parameters.BaseURL, err)))
-			return
-		}
-	}
 	effectiveName, effectiveType := req.Name, req.Type
 	if effectiveName == "" {
 		effectiveName = model.Name
@@ -819,9 +823,28 @@ func (h *ModelHandler) UpdateModel(c *gin.Context) {
 	if effectiveType == "" {
 		effectiveType = model.Type
 	}
-	if err := validateCatalogParameters(effectiveName, effectiveType, &req.Parameters); err != nil {
-		_ = c.Error(errors.NewBadRequestError(err.Error()))
-		return
+	if model.Source == types.ModelSourceCLI {
+		if err := validateAndNormalizeCLIModel(ctx, effectiveType, &req.Parameters); err != nil {
+			if appErr, ok := errors.IsAppError(err); ok {
+				_ = c.Error(appErr)
+			} else {
+				_ = c.Error(errors.NewBadRequestError(err.Error()))
+			}
+			return
+		}
+	} else {
+		// SSRF validation for updated model BaseURL
+		if req.Parameters.BaseURL != "" {
+			if err := secutils.ValidateURLForSSRF(req.Parameters.BaseURL); err != nil {
+				logger.Warnf(ctx, "SSRF validation failed for model BaseURL: %v", err)
+				c.Error(errors.NewBadRequestError(secutils.FormatSSRFError("Base URL", req.Parameters.BaseURL, err)))
+				return
+			}
+		}
+		if err := validateCatalogParameters(effectiveName, effectiveType, &req.Parameters); err != nil {
+			_ = c.Error(errors.NewBadRequestError(err.Error()))
+			return
+		}
 	}
 	// Credentials (api_key, app_secret) NEVER flow through this endpoint —
 	// they live behind the /credentials subresource. Force-preserve them by
@@ -1017,4 +1040,38 @@ func (h *ModelHandler) DeleteModel(c *gin.Context) {
 // call. Every model type is checked; see modelruntime.ValidateRow.
 func validateCatalogParameters(name string, modelType types.ModelType, params *types.ModelParameters) error {
 	return modelruntime.ValidateRow(name, modelType, params)
+}
+
+func validateAndNormalizeCLIModel(ctx context.Context, modelType types.ModelType, params *types.ModelParameters) error {
+	if !canManageCLIBridge(ctx) {
+		return errors.NewForbiddenError("only workspace administrators or owners can configure CLI models")
+	}
+	if modelType != types.ModelTypeKnowledgeQA {
+		return errors.NewBadRequestError("CLI models are only supported for KnowledgeQA (chat/agent) model type")
+	}
+	if params == nil {
+		return errors.NewBadRequestError("model parameters are required")
+	}
+	provider := strings.ToLower(strings.TrimSpace(params.Provider))
+	effort := ""
+	if params.CLI != nil {
+		if p := strings.ToLower(strings.TrimSpace(params.CLI.Provider)); p != "" {
+			provider = p
+		}
+		effort = strings.TrimSpace(params.CLI.ReasoningEffort)
+	}
+	if !clisidecar.IsValidProvider(provider) {
+		return errors.NewBadRequestError("invalid CLI provider (allowed: codex, agy, claude)")
+	}
+	params.Provider = provider
+	params.CLI = &types.CLIModelParameters{
+		Provider:        provider,
+		ReasoningEffort: effort,
+	}
+	params.BaseURL = ""
+	params.APIKey = ""
+	params.AppID = ""
+	params.AppSecret = ""
+	params.Spec = nil
+	return nil
 }
